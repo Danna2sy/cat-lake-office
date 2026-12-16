@@ -512,18 +512,39 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     // MARK: - Menu Bar Animated Cat
+    private var seqCache: [String: [String]] = [:]
+
     private func preloadIcons() {
         imageCache.removeAll()
+        seqCache.removeAll()
+        let fm = FileManager.default
         let prefixes = ["color", "mono"]
-        let names = ["run_0", "run_1", "run_2", "run_3", "wait_0", "wait_1", "sleep_0", "sleep_1"]
-        for p in prefixes {
-            for n in names {
-                let key = "\(p)_\(n)"
-                let path = iconsDir.appendingPathComponent("\(key).png").path
-                if let img = NSImage(contentsOfFile: path) {
-                    img.size = NSSize(width: 28, height: 22)
-                    img.isTemplate = (p == "mono")
-                    imageCache[key] = img
+        let groups = ["run", "wait", "sleep"]
+
+        for g in groups {
+            var found: [String] = []
+            for idx in 0..<32 {
+                let name = "\(g)_\(idx)"
+                let testPath = iconsDir.appendingPathComponent("color_\(name).png").path
+                if fm.fileExists(atPath: testPath) {
+                    found.append(name)
+                } else if !found.isEmpty {
+                    break
+                }
+            }
+            if !found.isEmpty {
+                seqCache[g] = found
+            }
+            for p in prefixes {
+                for n in found {
+                    let key = "\(p)_\(n)"
+                    let path = iconsDir.appendingPathComponent("\(key).png").path
+                    if let img = NSImage(contentsOfFile: path) {
+                        let aspect = img.size.height > 0 ? (img.size.width / img.size.height) : 1.3
+                        img.size = NSSize(width: max(20.0, round(22.0 * aspect)), height: 22.0)
+                        img.isTemplate = (p == "mono")
+                        imageCache[key] = img
+                    }
                 }
             }
         }
@@ -531,17 +552,24 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     private func frameSequence(for mode: String) -> [String] {
         switch mode {
-        case "working": return ["run_0", "run_1", "run_2", "run_3"]
-        case "waiting": return ["wait_0", "wait_1"]
-        default:        return ["sleep_0", "sleep_1"]
+        case "working": return seqCache["run"] ?? ["run_0", "run_1", "run_2", "run_3"]
+        case "waiting": return seqCache["wait"] ?? ["wait_0", "wait_1"]
+        default:        return seqCache["sleep"] ?? ["sleep_0", "sleep_1"]
         }
     }
 
     private func frameInterval(for mode: String) -> TimeInterval {
         switch mode {
-        case "working": return workingCount >= 2 ? 0.11 : 0.15
-        case "waiting": return 0.45
-        default:        return 0.95
+        case "working":
+            let count = (seqCache["run"] ?? []).count
+            if count >= 8 {
+                return workingCount >= 2 ? 0.060 : 0.085
+            }
+            return workingCount >= 2 ? 0.11 : 0.15
+        case "waiting":
+            return 0.30
+        default:
+            return 0.55
         }
     }
 
@@ -1006,6 +1034,8 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                     self.availableVersion = nil
                     if !newVer.isEmpty { self.currentVersion = newVer }
                     self.preloadIcons()
+                    self.frameIndex = 0
+                    self.restartAnimationTimer()
                     self.renderFrame()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
                         self.webView?.reloadFromOrigin()
