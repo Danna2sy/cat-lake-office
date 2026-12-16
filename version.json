@@ -1,8 +1,8 @@
 {
-  "version": "1.3.5",
+  "version": "1.3.6",
   "appVersion": "1.3.4",
   "repo": "Danna2sy/cat-lake-office",
   "branch": "main",
   "dmgUrl": "https://github.com/Danna2sy/cat-lake-office/releases/latest/download/CatLakeOffice-macOS.dmg",
-  "notes": "修复 Chrome 扩展在未刷新旧标签页或标签页休眠时出现 Receiving end does not exist 报错：支持派活时自动热注入脚本自愈，无需手动刷新 Gemini/豆包网页"
+  "notes": "猫猫详情抽屉精简为超清爽双框结构：上方「💬 当前回答」（干活中显示思考状态，完成即呈现最新完整回复）+ 下方「🧭 工作节点记录」（点击任意历史节点展开查看往期结果）"
 }

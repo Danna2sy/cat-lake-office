@@ -371,25 +371,33 @@
         </div>
       </form>
 
-      <!-- CURRENT REPORT + PREVIOUS RESULT + SELECTABLE CHOICES -->
+      <!-- BOX 1: CURRENT ANSWER (TOP) -->
       <div class="rounded-2xl p-3 bg-black/12 border border-current/12 space-y-2.5 text-xs">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 min-w-0">
-            <span class="font-semibold opacity-90 shrink-0">📋 当前动态</span>
+            <span class="font-semibold opacity-95 shrink-0">💬 当前回答</span>
             <span id="drawer-stage-badge" class="hidden px-2 py-0.5 rounded-full bg-current/12 text-[11px] font-medium truncate"></span>
             <span id="drawer-progress-badge" class="hidden px-1.5 py-0.5 rounded-md bg-amber-300/25 text-[10px] font-mono font-semibold shrink-0"></span>
           </div>
-          <a id="drawer-source-link" href="#" target="_blank" rel="noopener" class="hidden text-[11px] underline opacity-80 hover:opacity-100 shrink-0">↗ 打开对话</a>
-        </div>
-        <div id="drawer-activity" class="leading-relaxed"></div>
-
-        <!-- Previous Round Completed Result -->
-        <div id="drawer-prev-result-box" class="hidden rounded-xl p-2.5 bg-emerald-400/12 border border-emerald-300/30 space-y-1">
-          <div class="text-[11px] font-semibold opacity-95">✅ 上一轮完成结果</div>
-          <div id="drawer-prev-result" class="text-[11px] leading-relaxed whitespace-pre-wrap opacity-90"></div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button id="btn-copy-detail" type="button" class="hidden text-[11px] underline opacity-75 hover:opacity-100 cursor-pointer">复制</button>
+            <a id="drawer-source-link" href="#" target="_blank" rel="noopener" class="hidden text-[11px] underline opacity-80 hover:opacity-100">↗ 打开对话</a>
+          </div>
         </div>
 
-        <!-- Pending Choices / Gaps List -->
+        <!-- Option B: Clean thinking/working state while generating -->
+        <div id="drawer-working-box" class="hidden rounded-xl p-3 bg-amber-300/12 border border-amber-300/30 space-y-1">
+          <div class="flex items-center gap-2 font-medium text-amber-200">
+            <span class="inline-block w-2 h-2 rounded-full bg-amber-300 animate-pulse"></span>
+            <span>⚡ 正在思考 / 干活中...</span>
+          </div>
+          <div id="drawer-working-msg" class="text-[11px] opacity-80 leading-relaxed"></div>
+        </div>
+
+        <!-- Latest Answer Body -->
+        <div id="drawer-detail" class="text-[11.5px] leading-relaxed whitespace-pre-wrap max-h-56 overflow-y-auto opacity-92 pr-1"></div>
+
+        <!-- Pending Choices / Gaps List (attached right beneath current answer when waiting) -->
         <div id="drawer-choices-box" class="hidden rounded-xl p-2.5 bg-amber-300/15 border border-amber-300/40 space-y-1.5">
           <div class="flex items-center justify-between gap-2">
             <span id="drawer-choices-title" class="text-[11px] font-semibold">🙋 待你选择 / 补充的条目</span>
@@ -398,21 +406,12 @@
           <div id="drawer-choices-list" class="space-y-1"></div>
           <div class="text-[10px] opacity-65">点击任意一条即可复制文本，直接粘回豆包/Gemini 回复</div>
         </div>
-
-        <!-- Full Reply / Node Detail -->
-        <div id="drawer-detail-box" class="hidden rounded-xl p-2.5 bg-black/12 border border-current/10 space-y-1">
-          <div class="flex items-center justify-between">
-            <span class="text-[11px] font-semibold opacity-85">📄 完整回复 / 节点详情</span>
-            <button id="btn-copy-detail" type="button" class="text-[11px] underline opacity-75 hover:opacity-100 cursor-pointer">复制</button>
-          </div>
-          <div id="drawer-detail" class="text-[11px] leading-relaxed whitespace-pre-wrap max-h-40 overflow-y-auto opacity-90 pr-1"></div>
-        </div>
       </div>
 
-      <!-- WORKFLOW NODES TIMELINE -->
+      <!-- BOX 2: WORKFLOW NODES TIMELINE (BOTTOM) -->
       <div id="drawer-nodes-box" class="hidden rounded-2xl p-3 bg-black/10 border border-current/10 space-y-2 text-xs">
         <div class="flex items-center justify-between">
-          <span class="font-semibold opacity-90">🧭 项目工作节点记录</span>
+          <span class="font-semibold opacity-90">🧭 工作节点记录</span>
           <span id="drawer-nodes-count" class="text-[11px] opacity-65"></span>
         </div>
         <div id="drawer-nodes-list" class="space-y-1.5 max-h-52 overflow-y-auto pr-0.5"></div>
@@ -677,7 +676,7 @@
           <div class="flex items-center justify-between gap-2">
             <div>
               <div class="font-semibold opacity-95">🚀 线上热更新 · 永久免重下包</div>
-              <div id="update-status-text" class="opacity-70 text-[11px]">当前版本 v1.3.4 · 保留你的全部猫猫与配置</div>
+              <div id="update-status-text" class="opacity-70 text-[11px]">当前版本 v1.3.6 · 保留你的全部猫猫与配置</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button id="btn-check-update" type="button" class="px-2.5 py-1 rounded-lg bg-current/10 hover:bg-current/20 cursor-pointer transition">🔄 检查</button>
@@ -1306,13 +1305,13 @@
       const stageBadge = document.getElementById("drawer-stage-badge");
       const progBadge = document.getElementById("drawer-progress-badge");
       const srcLink = document.getElementById("drawer-source-link");
-      const prevBox = document.getElementById("drawer-prev-result-box");
-      const prevEl = document.getElementById("drawer-prev-result");
+      const copyBtn = document.getElementById("btn-copy-detail");
+      const workingBox = document.getElementById("drawer-working-box");
+      const workingMsg = document.getElementById("drawer-working-msg");
+      const detailEl = document.getElementById("drawer-detail");
       const choicesBox = document.getElementById("drawer-choices-box");
       const choicesTitle = document.getElementById("drawer-choices-title");
       const choicesList = document.getElementById("drawer-choices-list");
-      const detailBox = document.getElementById("drawer-detail-box");
-      const detailEl = document.getElementById("drawer-detail");
       const nodesBox = document.getElementById("drawer-nodes-box");
       const nodesCount = document.getElementById("drawer-nodes-count");
       const nodesList = document.getElementById("drawer-nodes-list");
@@ -1331,57 +1330,66 @@
         progBadge.classList.add("hidden");
       }
 
-      if (cat.lastUrl && /^https?:\/\//i.test(cat.lastUrl)) {
-        srcLink.href = cat.lastUrl;
+      const jumpUrl = cat.lastUrl || cat.boundUrl || "";
+      if (jumpUrl && /^https?:\/\//i.test(jumpUrl)) {
+        srcLink.href = jumpUrl;
         srcLink.classList.remove("hidden");
       } else {
         srcLink.classList.add("hidden");
       }
 
-      if (cat.lastPrevResult) {
-        prevEl.textContent = cat.lastPrevResult;
-        prevBox.classList.remove("hidden");
-      } else {
-        prevBox.classList.add("hidden");
-      }
-
-      const choices = Array.isArray(cat.lastChoices) ? cat.lastChoices : [];
-      if (choices.length) {
-        choicesTitle.textContent = `🙋 待你选择 / 补充的条目（${choices.length} 项）`;
-        choicesList.innerHTML = choices.map((ch, i) => `
-          <button type="button" data-choice-idx="${i}" class="drawer-choice-item w-full text-left rounded-lg px-2.5 py-1.5 bg-black/15 hover:bg-amber-300/25 border border-current/10 hover:border-amber-300/45 transition cursor-pointer flex items-start justify-between gap-2 text-[11px] leading-snug">
-            <span class="break-words">${escapeHtml(ch)}</span>
-            <span class="opacity-60 shrink-0 text-[10px]">复制</span>
-          </button>
-        `).join("");
-        choicesList.querySelectorAll(".drawer-choice-item").forEach(btn => {
-          btn.addEventListener("click", () => {
-            const idx = Number(btn.dataset.choiceIdx);
-            const item = choices[idx] || "";
-            copyTextWithToast(item, `📋 已复制「${item.slice(0, 18)}${item.length > 18 ? "…" : ""}」`);
-          });
-        });
-        choicesBox.classList.remove("hidden");
-      } else {
+      const isWorking = cat.status === "working";
+      if (isWorking) {
+        // Option B: while generating, show clean thinking/working indicator instead of stale reply
+        workingMsg.textContent = cat.msg || "正在认真处理你的最新指令，马上回来汇报~";
+        workingBox.classList.remove("hidden");
+        detailEl.textContent = "";
+        detailEl.classList.add("hidden");
+        copyBtn?.classList.add("hidden");
         choicesBox.classList.add("hidden");
-      }
-
-      if (cat.lastDetail) {
-        detailEl.textContent = cat.lastDetail;
-        detailBox.classList.remove("hidden");
       } else {
-        detailBox.classList.add("hidden");
+        workingBox.classList.add("hidden");
+        const answerText = (cat.lastDetail || "").trim();
+        if (answerText) {
+          detailEl.textContent = answerText;
+          detailEl.classList.remove("hidden");
+          copyBtn?.classList.remove("hidden");
+        } else {
+          detailEl.textContent = cat.msg || "在湖面上静静吹风待命中...";
+          detailEl.classList.remove("hidden");
+          copyBtn?.classList.add("hidden");
+        }
+
+        const choices = Array.isArray(cat.lastChoices) ? cat.lastChoices : [];
+        if (choices.length) {
+          choicesTitle.textContent = `🙋 待你选择 / 补充的条目（${choices.length} 项）`;
+          choicesList.innerHTML = choices.map((ch, i) => `
+            <button type="button" data-choice-idx="${i}" class="drawer-choice-item w-full text-left rounded-lg px-2.5 py-1.5 bg-black/15 hover:bg-amber-300/25 border border-current/10 hover:border-amber-300/45 transition cursor-pointer flex items-start justify-between gap-2 text-[11px] leading-snug">
+              <span class="break-words">${escapeHtml(ch)}</span>
+              <span class="opacity-60 shrink-0 text-[10px]">复制</span>
+            </button>
+          `).join("");
+          choicesList.querySelectorAll(".drawer-choice-item").forEach(btn => {
+            btn.addEventListener("click", () => {
+              const idx = Number(btn.dataset.choiceIdx);
+              const item = choices[idx] || "";
+              copyTextWithToast(item, `📋 已复制「${item.slice(0, 18)}${item.length > 18 ? "…" : ""}」`);
+            });
+          });
+          choicesBox.classList.remove("hidden");
+        } else {
+          choicesBox.classList.add("hidden");
+        }
       }
 
       const nodes = Array.isArray(cat.nodes) ? cat.nodes : [];
       if (nodes.length) {
         nodesCount.textContent = `最近 ${nodes.length} 个节点`;
-        nodesList.innerHTML = nodes.map((nd, idx) => {
+        nodesList.innerHTML = nodes.map((nd) => {
           const nst = STATUS_MAP[nd.status] || STATUS_MAP.idle;
           const nChoices = Array.isArray(nd.choices) ? nd.choices : [];
-          const hasExtra = Boolean(nd.prevResult || nd.detail || nChoices.length);
+          const hasExtra = Boolean(nd.detail || nChoices.length);
           const innerExtra = `
-            ${nd.prevResult ? `<div class="mt-1.5 rounded-lg p-2 bg-emerald-400/10 border border-emerald-300/25 text-[11px] leading-relaxed whitespace-pre-wrap"><span class="font-semibold">上轮产出：</span>${escapeHtml(nd.prevResult)}</div>` : ""}
             ${nChoices.length ? `<ul class="mt-1.5 rounded-lg p-2 bg-amber-300/12 border border-amber-300/30 space-y-0.5 text-[11px]">${nChoices.map(x => `<li>• ${escapeHtml(x)}</li>`).join("")}</ul>` : ""}
             ${nd.detail ? `<div class="mt-1.5 text-[11px] leading-relaxed whitespace-pre-wrap opacity-85">${escapeHtml(nd.detail)}</div>` : ""}
           `;
@@ -1397,7 +1405,7 @@
             `;
           }
           return `
-            <details class="rounded-xl px-2.5 py-2 bg-black/10 border border-current/10 text-[11px]" ${idx === 1 ? "open" : ""}>
+            <details class="rounded-xl px-2.5 py-2 bg-black/10 border border-current/10 text-[11px]">
               <summary class="cursor-pointer list-none flex items-center justify-between gap-2">
                 <div class="min-w-0 flex items-center gap-1.5">
                   <span class="shrink-0">${nst.icon}</span>
@@ -1407,7 +1415,7 @@
                 </div>
                 <span class="font-mono text-[10px] opacity-65 shrink-0">${escapeHtml(nd.time || "")} ▾</span>
               </summary>
-              <div class="opacity-80 mt-1">${escapeHtml(nd.msg || "")}</div>
+              ${nd.msg ? `<div class="opacity-75 mt-1">${escapeHtml(nd.msg)}</div>` : ""}
               ${innerExtra}
             </details>
           `;
@@ -1445,7 +1453,6 @@
       platEl.textContent = cat.platform;
       platEl.style.background = cat.platform === "Gemini" ? "rgba(139, 156, 246, 0.24)" : "rgba(94, 194, 183, 0.24)";
       document.getElementById("drawer-status-text").textContent = `${st.icon} 当前状态：${st.label}${cat.manualOverride ? "（手动锁定）" : "（随时间作息）"}`;
-      document.getElementById("drawer-activity").textContent = cat.msg || "在湖面上静静吹风待命中...";
 
       renderDrawerWorkflow(cat);
       populateEditForm(cat);
