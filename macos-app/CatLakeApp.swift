@@ -85,7 +85,17 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         set { UserDefaults.standard.set(newValue, forKey: "cat_wallpaper_interactive") }
     }
 
+    private var pet3DEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: "cat_pet_3d_enabled") == nil { return true }
+            return UserDefaults.standard.bool(forKey: "cat_pet_3d_enabled")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "cat_pet_3d_enabled") }
+    }
+
     private var lakeVisible: Bool = true
+    private var petWindow: CatOfficeWindow?
+    private var petWebView: WKWebView?
 
     // MARK: - Lifecycle
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -336,6 +346,7 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             DispatchQueue.main.async {
                 self.pollHubState()
                 self.buildAndShowOfficeWindow()
+                self.showOrHidePetWindow()
             }
         }
     }
@@ -478,6 +489,47 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "petHost", let body = message.body as? [String: Any], let type = body["type"] as? String {
+            DispatchQueue.main.async {
+                if type == "drag", let pw = self.petWindow {
+                    let dx = body["dx"] as? CGFloat ?? CGFloat(body["dx"] as? Double ?? 0)
+                    let dy = body["dy"] as? CGFloat ?? CGFloat(body["dy"] as? Double ?? 0)
+                    var origin = pw.frame.origin
+                    origin.x += dx
+                    origin.y -= dy
+                    pw.setFrameOrigin(origin)
+                } else if type == "stroll", let pw = self.petWindow {
+                    let dx = body["dx"] as? CGFloat ?? CGFloat(body["dx"] as? Double ?? 0)
+                    let sc = pw.screen ?? NSScreen.main ?? NSScreen.screens.first
+                    let vf = sc?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+                    var origin = pw.frame.origin
+                    origin.x += dx
+                    let minX = vf.minX + 12
+                    let maxX = vf.maxX - pw.frame.width - 12
+                    if origin.x <= minX {
+                        origin.x = minX
+                        self.petWebView?.evaluateJavaScript("if (typeof window.__setPetWallBounce === 'function') window.__setPetWallBounce(1);", completionHandler: nil)
+                    } else if origin.x >= maxX {
+                        origin.x = maxX
+                        self.petWebView?.evaluateJavaScript("if (typeof window.__setPetWallBounce === 'function') window.__setPetWallBounce(-1);", completionHandler: nil)
+                    }
+                    pw.setFrameOrigin(origin)
+                } else if type == "openCat", let catId = body["catId"] as? String, !catId.isEmpty {
+                    self.lakeVisible = true
+                    if self.displayMode == "wallpaper" {
+                        self.overlayAutoElevated = true
+                    }
+                    self.showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
+                    if self.displayMode == "wallpaper" {
+                        self.refreshWallpaperElevation(forceFocus: true)
+                    }
+                    let safeId = catId.replacingOccurrences(of: "'", with: "\\'")
+                    self.webView?.evaluateJavaScript("if (typeof openCatDrawer === 'function') openCatDrawer('\(safeId)', true, false);", completionHandler: nil)
+                }
+            }
+            return
+        }
+
         guard message.name == "catHost",
               let body = message.body as? [String: Any],
               let type = body["type"] as? String else { return }
@@ -501,6 +553,53 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 NSApplication.shared.terminate(nil)
             }
         }
+    }
+
+    // MARK: - 3D Desktop Companion Pet Window
+    private func showOrHidePetWindow() {
+        if !pet3DEnabled {
+            petWindow?.orderOut(nil)
+            return
+        }
+        if let pw = petWindow {
+            pw.orderFrontRegardless()
+            return
+        }
+        let sc = NSScreen.main ?? NSScreen.screens.first
+        let vf = sc?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let size = NSSize(width: 240, height: 240)
+        let rect = NSRect(x: vf.maxX - size.width - 36, y: vf.minY + 14, width: size.width, height: size.height)
+
+        let pw = CatOfficeWindow(
+            contentRect: rect,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        pw.level = .floating
+        pw.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        pw.backgroundColor = .clear
+        pw.isOpaque = false
+        pw.hasShadow = false
+        pw.isMovable = false
+        pw.hidesOnDeactivate = false
+        pw.ignoresMouseEvents = false
+        pw.allowKeyFocus = true
+        pw.isReleasedWhenClosed = false
+
+        let cfg = WKWebViewConfiguration()
+        cfg.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+        cfg.userContentController.add(self, name: "petHost")
+        let wv = WKWebView(frame: NSRect(origin: .zero, size: size), configuration: cfg)
+        wv.setValue(false, forKey: "drawsBackground")
+        wv.autoresizingMask = [.width, .height]
+        if let url = URL(string: "\(hubURL)/pet3d.html") {
+            wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+        pw.contentView = wv
+        petWebView = wv
+        petWindow = pw
+        pw.orderFrontRegardless()
     }
 
     private func buildAndShowOfficeWindow() {
@@ -879,6 +978,15 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 titleItem.representedObject = wc.id
                 menu.addItem(titleItem)
 
+                let confirmItem = NSMenuItem(
+                    title: "   ✅ 已确认「\(wc.name)」（消除待确认提醒）",
+                    action: #selector(confirmWaitingCatFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                confirmItem.target = self
+                confirmItem.representedObject = wc.id
+                menu.addItem(confirmItem)
+
                 if !wc.prevResult.isEmpty {
                     let prevItem = NSMenuItem(
                         title: "   ✅ 上轮：\(truncate(wc.prevResult, maxLen: 34))",
@@ -985,7 +1093,18 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
         menu.addItem(NSMenuItem.separator())
 
-        // Appearance & Launch at Login
+        // Appearance, 3D Pet & Launch at Login
+        let petItem = NSMenuItem(title: "🐱 桌面 3D 陪伴小猫（办公伴侣+播报状态）", action: #selector(togglePet3D), keyEquivalent: "p")
+        petItem.target = self
+        petItem.state = pet3DEnabled ? .on : .off
+        menu.addItem(petItem)
+
+        if pet3DEnabled {
+            let poseItem = NSMenuItem(title: "🐾 让 3D 小猫换姿势（坐 / 溜达 / 趴睡）", action: #selector(cyclePet3DPose), keyEquivalent: "")
+            poseItem.target = self
+            menu.addItem(poseItem)
+        }
+
         let styleTitle = useMonoIcons ? "🎨 切换菜单栏图标：🧡 彩色小橘猫" : "🎨 切换菜单栏图标：⚫ 极简黑白模板"
         let styleItem = NSMenuItem(title: styleTitle, action: #selector(toggleIconStyle), keyEquivalent: "")
         styleItem.target = self
@@ -1090,6 +1209,37 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             editorWindow?.orderOut(nil)
             officeWindow?.orderOut(nil)
         }
+    }
+
+    @objc private func confirmWaitingCatFromMenu(_ sender: NSMenuItem) {
+        guard let catId = sender.representedObject as? String, !catId.isEmpty,
+              let url = URL(string: "\(hubURL)/api/report") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 3.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "cat": catId,
+            "status": "done",
+            "msg": "主人已确认完毕，本喵收工啦 ✅",
+            "source": "menubar-confirm"
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                self?.pollHubState()
+            }
+        }.resume()
+    }
+
+    @objc private func togglePet3D() {
+        pet3DEnabled = !pet3DEnabled
+        showOrHidePetWindow()
+    }
+
+    @objc private func cyclePet3DPose() {
+        pet3DEnabled = true
+        showOrHidePetWindow()
+        petWebView?.evaluateJavaScript("if (typeof window.__cyclePetPose === 'function') window.__cyclePetPose();", completionHandler: nil)
     }
 
     @objc private func toggleIconStyle() {

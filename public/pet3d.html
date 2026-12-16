@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D 桌面陪伴小猫</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: transparent !important;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    }
+    #stage {
+      position: relative; width: 100%; height: 100%;
+      cursor: grab;
+    }
+    #stage.dragging { cursor: grabbing; }
+    canvas {
+      display: block; width: 100%; height: 100%;
+      background: transparent !important;
+    }
+
+    /* Cozy speech / AI status bubble above the 3D kitten */
+    #bubble {
+      position: absolute; top: 8px; left: 50%; transform: translateX(-50%) translateY(6px);
+      max-width: 218px; min-width: 118px;
+      padding: 7px 11px; border-radius: 15px;
+      background: rgba(18, 28, 44, 0.86); color: #f8fafc;
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      font-size: 11.5px; line-height: 1.4; text-align: center;
+      opacity: 0; pointer-events: none;
+      transition: opacity 0.22s ease, transform 0.22s ease;
+      z-index: 10;
+    }
+    #bubble.show {
+      opacity: 1; transform: translateX(-50%) translateY(0);
+      pointer-events: auto;
+    }
+    #bubble.waiting {
+      border-color: rgba(251, 191, 36, 0.85);
+      background: rgba(34, 24, 14, 0.92);
+    }
+    #bubble-text { word-break: break-word; }
+    #bubble-actions {
+      display: none; justify-content: center; gap: 6px; margin-top: 6px;
+    }
+    #bubble.waiting #bubble-actions { display: flex; }
+    .b-btn {
+      border: none; border-radius: 9px; padding: 3px 9px;
+      font-size: 11px; font-weight: 600; cursor: pointer;
+      transition: transform 0.12s ease, filter 0.12s ease;
+    }
+    .b-btn:hover { filter: brightness(1.08); transform: scale(1.03); }
+    .b-btn-ok { background: #34d399; color: #052e16; }
+    .b-btn-view { background: rgba(255,255,255,0.16); color: #f8fafc; }
+
+    /* Floating Zzz & Heart particles */
+    #fx-layer {
+      position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 8;
+    }
+    .fx-item {
+      position: absolute; font-weight: 700; opacity: 0;
+      animation: floatUp 1.9s ease-out forwards;
+      text-shadow: 0 2px 6px rgba(0,0,0,0.35);
+    }
+    @keyframes floatUp {
+      0% { opacity: 0; transform: translateY(0) scale(0.7); }
+      20% { opacity: 0.95; }
+      100% { opacity: 0; transform: translateY(-44px) scale(1.15); }
+    }
+
+    /* Subtle hover posture bar at bottom */
+    #mini-bar {
+      position: absolute; bottom: 6px; left: 50%; transform: translateX(-50%);
+      display: flex; align-items: center; gap: 4px;
+      padding: 3px 6px; border-radius: 999px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(255,255,255,0.16);
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+      opacity: 0; transition: opacity 0.2s ease;
+      z-index: 12;
+    }
+    #stage:hover #mini-bar { opacity: 1; }
+    .m-btn {
+      border: none; background: transparent; color: #e2e8f0;
+      font-size: 11px; padding: 2px 6px; border-radius: 999px; cursor: pointer;
+    }
+    .m-btn:hover { background: rgba(255,255,255,0.15); }
+    .m-btn.active { background: rgba(251, 191, 36, 0.28); color: #fde68a; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div id="stage" title="拖动可移动小猫 · 单击摸头 · 双击切换坐/走/趴">
+    <div id="bubble">
+      <div id="bubble-text">喵~ 陪你一起办公啦 🐾</div>
+      <div id="bubble-actions">
+        <button id="btn-confirm" class="b-btn b-btn-ok">✅ 已确认</button>
+        <button id="btn-view" class="b-btn b-btn-view">查看</button>
+      </div>
+    </div>
+    <div id="fx-layer"></div>
+    <div id="mini-bar">
+      <button class="m-btn" data-pose="sit" title="端坐看你">坐</button>
+      <button class="m-btn" data-pose="walk" title="来回溜达">走</button>
+      <button class="m-btn" data-pose="sleep" title="趴着打盹">趴</button>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from "./vendor/three.module.min.js";
+    import { GLTFLoader } from "./vendor/GLTFLoader.js";
+
+    const stage = document.getElementById("stage");
+    const bubble = document.getElementById("bubble");
+    const bubbleText = document.getElementById("bubble-text");
+    const btnConfirm = document.getElementById("btn-confirm");
+    const btnView = document.getElementById("btn-view");
+    const fxLayer = document.getElementById("fx-layer");
+    const poseBtns = Array.from(document.querySelectorAll(".m-btn"));
+
+    // --- Three.js Transparent Scene ---
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "low-power" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.setClearColor(0x000000, 0);
+    stage.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.1, 20);
+    camera.position.set(0, 0.72, 2.35);
+    camera.lookAt(0, 0.42, 0);
+
+    // Warm, soft studio lighting for golden tabby fur
+    const hemi = new THREE.HemisphereLight(0xfff8ec, 0x7c6a58, 1.35);
+    scene.add(hemi);
+    const keyLight = new THREE.DirectionalLight(0xfff4e0, 1.55);
+    keyLight.position.set(2.2, 3.2, 2.8);
+    scene.add(keyLight);
+    const rimLight = new THREE.DirectionalLight(0xdbeafe, 0.75);
+    rimLight.position.set(-2.4, 1.8, -1.6);
+    scene.add(rimLight);
+
+    // Soft contact shadow + cozy nap cushion (visible when sleeping)
+    const shadowGeo = new THREE.CircleGeometry(0.46, 36);
+    const shadowMat = new THREE.MeshBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.22, depthWrite: false });
+    const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
+    shadowMesh.rotation.x = -Math.PI / 2;
+    shadowMesh.position.y = 0.004;
+    scene.add(shadowMesh);
+
+    const cushionGeo = new THREE.CylinderGeometry(0.48, 0.52, 0.06, 32);
+    const cushionMat = new THREE.MeshStandardMaterial({ color: 0xf6d3a5, roughness: 0.92, metalness: 0.0, transparent: true, opacity: 0 });
+    const cushionMesh = new THREE.Mesh(cushionGeo, cushionMat);
+    cushionMesh.position.y = 0.03;
+    scene.add(cushionMesh);
+
+    // --- Load 44-Bone Rigged Kitten GLB ---
+    const catGroup = new THREE.Group();
+    scene.add(catGroup);
+
+    const bones = {};
+    const restRot = {};
+    let modelLoaded = false;
+
+    const loader = new GLTFLoader();
+    loader.load("/models/cat_pet.glb", (gltf) => {
+      const root = gltf.scene;
+      // Center and place feet squarely on y = 0
+      const box = new THREE.Box3().setFromObject(root);
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const scale = 0.98 / Math.max(size.y, 0.5);
+      root.scale.setScalar(scale);
+      root.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+
+      root.traverse((obj) => {
+        if (obj.isBone && obj.name) {
+          bones[obj.name] = obj;
+          restRot[obj.name] = obj.rotation.clone();
+        }
+        if (obj.isMesh && obj.material) {
+          obj.material.roughness = Math.max(0.65, obj.material.roughness ?? 0.8);
+          obj.material.metalness = 0.0;
+        }
+      });
+
+      catGroup.add(root);
+      modelLoaded = true;
+      showBubble("喵~ 我来桌面陪你办公啦 🐾", false, 3200);
+    });
+
+    // --- State Machine: sit | walk | sleep + AI working | waiting ---
+    let manualPose = null; // null = auto cycle
+    let autoPose = "sit";  // sit | walk | sleep
+    let nextPoseAt = performance.now() + 14000;
+    let walkDir = 1;       // 1 = right, -1 = left
+    let walkStepAccum = 0;
+
+    let aiMode = "idle";   // idle | working | waiting
+    let waitingCat = null;
+    let workingNames = [];
+    let petHappyUntil = 0;
+    let bubbleTimer = null;
+    let lastZzzAt = 0;
+    let pointerX = 0, pointerY = 0;
+
+    function getActivePose() {
+      if (aiMode === "waiting") return "waiting";
+      if (manualPose) return manualPose;
+      if (aiMode === "working") return "walk";
+      return autoPose;
+    }
+
+    function updatePoseButtons() {
+      const p = getActivePose();
+      poseBtns.forEach((b) => b.classList.toggle("active", b.dataset.pose === p));
+    }
+
+    function spawnFx(symbol, color = "#fde68a") {
+      const el = document.createElement("div");
+      el.className = "fx-item";
+      el.textContent = symbol;
+      el.style.color = color;
+      el.style.left = `${44 + Math.random() * 24}%`;
+      el.style.top = `${26 + Math.random() * 14}%`;
+      el.style.fontSize = `${12 + Math.random() * 5}px`;
+      fxLayer.appendChild(el);
+      setTimeout(() => el.remove(), 1950);
+    }
+
+    function showBubble(text, isWaiting = false, autoHideMs = 0) {
+      bubbleText.textContent = text;
+      bubble.classList.toggle("waiting", Boolean(isWaiting));
+      bubble.classList.add("show");
+      clearTimeout(bubbleTimer);
+      if (autoHideMs > 0 && !isWaiting) {
+        bubbleTimer = setTimeout(() => {
+          if (aiMode !== "waiting") bubble.classList.remove("show");
+        }, autoHideMs);
+      }
+    }
+
+    function postNative(payload) {
+      try {
+        window.webkit?.messageHandlers?.petHost?.postMessage(payload);
+      } catch {}
+    }
+
+    window.__cyclePetPose = function() {
+      const order = ["sit", "walk", "sleep"];
+      const cur = manualPose || autoPose;
+      manualPose = order[(order.indexOf(cur) + 1) % order.length];
+      updatePoseButtons();
+      const labels = { sit: "端正坐好陪你看屏幕 👀", walk: "出去巡逻溜达一圈 🐾", sleep: "铺好小毯子趴着打盹 Zzz" };
+      showBubble(labels[manualPose], false, 2200);
+    };
+
+    window.__setPetWallBounce = function(dir) {
+      if (dir === 1 || dir === -1) walkDir = dir;
+    };
+
+    poseBtns.forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const p = btn.dataset.pose;
+        manualPose = (manualPose === p) ? null : p;
+        autoPose = p;
+        updatePoseButtons();
+        const labels = { sit: "端坐陪你 👀", walk: "来回溜达中 🐾", sleep: "趴下打盹 Zzz" };
+        showBubble(labels[p], false, 2000);
+      });
+    });
+
+    btnConfirm.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!waitingCat) return;
+      const target = waitingCat;
+      waitingCat = null;
+      aiMode = workingNames.length ? "working" : "idle";
+      bubble.classList.remove("waiting");
+      showBubble(`✅ 已确认「${target.name}」啦！`, false, 2200);
+      spawnFx("✨", "#34d399");
+      try {
+        await fetch("/api/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            cat: target.id,
+            status: "done",
+            msg: "主人已确认完毕，本喵收工啦 ✅",
+            source: "pet3d-confirm",
+          }),
+        });
+      } catch {}
+    });
+
+    btnView.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (waitingCat) {
+        postNative({ type: "openCat", catId: waitingCat.id });
+      }
+    });
+
+    // --- Drag to move transparent native window + Click to pet + Double-click to switch pose ---
+    let isPointerDown = false;
+    let didDrag = false;
+    let downX = 0, downY = 0;
+    let lastScreenX = 0, lastScreenY = 0;
+
+    stage.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("#bubble, #mini-bar")) return;
+      isPointerDown = true;
+      didDrag = false;
+      downX = e.screenX;
+      downY = e.screenY;
+      lastScreenX = e.screenX;
+      lastScreenY = e.screenY;
+      stage.classList.add("dragging");
+      stage.setPointerCapture(e.pointerId);
+    });
+
+    stage.addEventListener("pointermove", (e) => {
+      const rect = stage.getBoundingClientRect();
+      pointerX = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
+      pointerY = ((e.clientY - rect.top) / Math.max(rect.height, 1)) * 2 - 1;
+
+      if (!isPointerDown) return;
+      const dx = e.screenX - lastScreenX;
+      const dy = e.screenY - lastScreenY;
+      if (Math.hypot(e.screenX - downX, e.screenY - downY) > 4) {
+        didDrag = true;
+      }
+      if (didDrag && (dx !== 0 || dy !== 0)) {
+        lastScreenX = e.screenX;
+        lastScreenY = e.screenY;
+        postNative({ type: "drag", dx, dy });
+      }
+    });
+
+    stage.addEventListener("pointerup", (e) => {
+      if (!isPointerDown) return;
+      isPointerDown = false;
+      stage.classList.remove("dragging");
+      if (!didDrag) {
+        // Petting the kitten!
+        petHappyUntil = performance.now() + 1800;
+        spawnFx("💛", "#fbbf24");
+        spawnFx("🐾", "#fde68a");
+        if (aiMode !== "waiting") {
+          const lines = [
+            "呼噜呼噜~ 摸头最舒服啦 💛",
+            "喵呜~ 今天也在陪你认真干活！",
+            "记得喝口水歇一歇眼哦 🐾",
+            "需要我帮你盯着 AI 进度吗？",
+          ];
+          showBubble(lines[Math.floor(Math.random() * lines.length)], false, 2400);
+        }
+      }
+    });
+
+    stage.addEventListener("dblclick", (e) => {
+      if (e.target.closest("#bubble, #mini-bar")) return;
+      window.__cyclePetPose();
+    });
+
+    // --- Live SSE Connection to Local Hub for AI Status Announcements ---
+    function connectHub() {
+      try {
+        const es = new EventSource("/api/events");
+        es.addEventListener("state", (ev) => {
+          try {
+            const snap = JSON.parse(ev.data || "{}");
+            const cats = Array.isArray(snap.cats) ? snap.cats : [];
+            const wait = cats.find((c) => c.status === "waiting") || null;
+            const works = cats.filter((c) => c.status === "working").map((c) => c.name);
+            const prevMode = aiMode;
+            const prevWaitId = waitingCat?.id || null;
+
+            waitingCat = wait;
+            workingNames = works;
+            aiMode = wait ? "waiting" : (works.length ? "working" : "idle");
+
+            if (aiMode === "waiting" && wait) {
+              const extra = (wait.lastChoices && wait.lastChoices.length) ? `（${wait.lastChoices.length}项待选）` : "";
+              showBubble(`🙋 ${wait.name} 等你确认${extra}`, true, 0);
+              if (prevWaitId !== wait.id) spawnFx("❗", "#fbbf24");
+            } else if (aiMode === "working") {
+              bubble.classList.remove("waiting");
+              if (prevMode !== "working") {
+                showBubble(`⚡ ${works.slice(0, 2).join("、")} 正在干活中~`, false, 3000);
+              }
+            } else {
+              bubble.classList.remove("waiting");
+              if (prevMode === "waiting") bubble.classList.remove("show");
+            }
+            updatePoseButtons();
+          } catch {}
+        });
+      } catch {}
+    }
+    connectHub();
+
+    // --- Animation Loop (Driving real 44-bone skeleton!) ---
+    function setBoneDelta(name, rx = 0, ry = 0, rz = 0, lerpAmt = 0.14) {
+      const b = bones[name];
+      const r = restRot[name];
+      if (!b || !r) return;
+      b.rotation.x += ((r.x + rx) - b.rotation.x) * lerpAmt;
+      b.rotation.y += ((r.y + ry) - b.rotation.y) * lerpAmt;
+      b.rotation.z += ((r.z + rz) - b.rotation.z) * lerpAmt;
+    }
+
+    let lastTime = performance.now();
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+      const t = now / 1000;
+
+      // Autonomous posture rhythm when idle & no manual lock
+      if (!manualPose && aiMode === "idle" && now > nextPoseAt) {
+        const choices = ["sit", "walk", "sleep"];
+        const others = choices.filter((c) => c !== autoPose);
+        autoPose = others[Math.floor(Math.random() * others.length)];
+        nextPoseAt = now + (autoPose === "walk" ? 9000 + Math.random() * 6000 : 14000 + Math.random() * 12000);
+        if (autoPose === "walk" && Math.random() < 0.5) walkDir *= -1;
+        updatePoseButtons();
+      }
+
+      const pose = getActivePose();
+      const isHappy = now < petHappyUntil;
+
+      // Smoothly show/hide nap cushion
+      const targetCushionOpacity = pose === "sleep" ? 0.92 : 0.0;
+      cushionMat.opacity += (targetCushionOpacity - cushionMat.opacity) * 0.08;
+      cushionMesh.visible = cushionMat.opacity > 0.02;
+
+      if (modelLoaded) {
+        let targetYaw = 0;
+        let targetY = 0;
+        let targetScaleY = 1.0;
+        let targetPitch = 0;
+
+        if (pose === "walk") {
+          // Lively patrolling stroll along screen bottom!
+          const speed = aiMode === "working" ? 7.5 : 5.2;
+          targetYaw = walkDir > 0 ? 0.85 : -0.85;
+          targetY = Math.abs(Math.sin(t * speed)) * 0.045;
+          targetScaleY = 1.0 + Math.sin(t * speed * 2) * 0.022;
+
+          // Drive front limbs & lively tail
+          setBoneDelta("tripo::0_Left_Limb_0", Math.sin(t * speed) * 0.34, 0, 0, 0.25);
+          setBoneDelta("tripo::0_Right_Limb_0", -Math.sin(t * speed) * 0.34, 0, 0, 0.25);
+          setBoneDelta("tripo::Tail_0", 0.12, Math.sin(t * speed * 0.8) * 0.32, 0, 0.16);
+          setBoneDelta("tripo::Tail_1", 0, Math.sin(t * speed * 0.8 - 0.6) * 0.36, 0, 0.16);
+          setBoneDelta("tripo::Spine_0", Math.sin(t * speed) * 0.04, 0, Math.sin(t * speed) * 0.03, 0.18);
+          setBoneDelta("tripo::Head_0", -0.04, Math.sin(t * speed * 0.5) * 0.08, 0, 0.15);
+
+          // Move the native transparent window smoothly!
+          if (!isPointerDown) {
+            walkStepAccum += dt * (aiMode === "working" ? 56 : 34) * walkDir;
+            if (Math.abs(walkStepAccum) >= 1.0) {
+              const step = Math.trunc(walkStepAccum);
+              walkStepAccum -= step;
+              postNative({ type: "stroll", dx: step });
+            }
+          }
+        } else if (pose === "sleep") {
+          // Cozy lowered nap on warm cushion
+          targetYaw = 0.38;
+          targetY = 0.04;
+          targetScaleY = 0.78 + Math.sin(t * 1.45) * 0.022;
+          targetPitch = 0.18;
+
+          setBoneDelta("tripo::Spine_0", 0.22 + Math.sin(t * 1.45) * 0.03, 0, 0.08, 0.08);
+          setBoneDelta("tripo::Head_0", 0.28 + Math.sin(t * 1.45) * 0.02, 0.16, 0.14, 0.08);
+          setBoneDelta("tripo::Tail_0", 0.08, 0.25 + Math.sin(t * 0.9) * 0.06, 0, 0.08);
+          setBoneDelta("tripo::Tail_1", 0, 0.22, 0, 0.08);
+          setBoneDelta("tripo::0_Left_Limb_0", 0.25, 0, 0, 0.08);
+          setBoneDelta("tripo::0_Right_Limb_0", 0.25, 0, 0, 0.08);
+
+          if (now - lastZzzAt > 2400) {
+            lastZzzAt = now;
+            spawnFx(Math.random() > 0.4 ? "z" : "Z", "#bfdbfe");
+          }
+        } else if (pose === "waiting") {
+          // Excitedly facing user & waving right front paw!
+          targetYaw = 0;
+          targetY = Math.abs(Math.sin(t * 4.2)) * 0.02;
+          targetScaleY = 1.0 + Math.sin(t * 4.2) * 0.015;
+
+          setBoneDelta("tripo::0_Right_Limb_0", -0.68 + Math.sin(t * 7.5) * 0.18, 0, 0.18, 0.22);
+          setBoneDelta("tripo::0_Left_Limb_0", 0, 0, 0, 0.15);
+          setBoneDelta("tripo::Head_0", -0.08, Math.sin(t * 3.0) * 0.12, Math.sin(t * 3.0) * 0.08, 0.16);
+          setBoneDelta("tripo::Spine_0", -0.05, 0, 0, 0.15);
+          setBoneDelta("tripo::Tail_0", 0.1, Math.sin(t * 5.0) * 0.28, 0, 0.18);
+          setBoneDelta("tripo::Tail_1", 0, Math.sin(t * 5.0 - 0.5) * 0.3, 0, 0.18);
+        } else {
+          // Default "sit": calm sitting companion tracking pointer + gentle breathing & tail sway
+          targetYaw = pointerX * 0.22;
+          targetScaleY = 1.0 + Math.sin(t * 2.1) * 0.014;
+
+          setBoneDelta("tripo::Head_0", pointerY * 0.14, pointerX * 0.26, Math.sin(t * 1.1) * 0.05, 0.12);
+          setBoneDelta("tripo::Spine_0", Math.sin(t * 2.1) * 0.025, 0, 0, 0.12);
+          setBoneDelta("tripo::Tail_0", 0.05, Math.sin(t * 1.8) * 0.24, 0, 0.12);
+          setBoneDelta("tripo::Tail_1", 0, Math.sin(t * 1.8 - 0.7) * 0.28, 0, 0.12);
+          setBoneDelta("tripo::0_Left_Limb_0", 0, 0, 0, 0.12);
+          setBoneDelta("tripo::0_Right_Limb_0", 0, 0, 0, 0.12);
+        }
+
+        if (isHappy) {
+          targetY += Math.abs(Math.sin(t * 11)) * 0.04;
+          setBoneDelta("tripo::Head_0", -0.14, Math.sin(t * 10) * 0.14, Math.sin(t * 10) * 0.1, 0.25);
+        }
+
+        catGroup.rotation.y += (targetYaw - catGroup.rotation.y) * 0.1;
+        catGroup.rotation.x += (targetPitch - catGroup.rotation.x) * 0.1;
+        catGroup.position.y += (targetY - catGroup.position.y) * 0.16;
+        catGroup.scale.y += (targetScaleY - catGroup.scale.y) * 0.14;
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    window.addEventListener("resize", () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    updatePoseButtons();
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

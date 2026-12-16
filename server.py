@@ -1207,6 +1207,8 @@ MIME_TYPES = {
     ".jpg": "image/jpeg",
     ".webp": "image/webp",
     ".svg": "image/svg+xml",
+    ".glb": "model/gltf-binary",
+    ".mjs": "application/javascript; charset=utf-8",
 }
 
 

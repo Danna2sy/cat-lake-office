@@ -1,8 +1,8 @@
 {
-  "version": "1.3.7",
-  "appVersion": "1.3.4",
+  "version": "1.4.0",
+  "appVersion": "1.4.0",
   "repo": "Danna2sy/cat-lake-office",
   "branch": "main",
   "dmgUrl": "https://github.com/Danna2sy/cat-lake-office/releases/latest/download/CatLakeOffice-macOS.dmg",
-  "notes": "彻底修复 Gemini/豆包网页版切换其他对话时误绑原猫猫、污染历史记录与节点的问题：严格一对一绑定，切去未绑定对话自动静默不联动，绝不覆盖已绑定猫猫"
+  "notes": "重磅上线 3D 桌面陪伴小猫（你的专属 44 骨骼金渐层，透明浮窗置顶，自动端坐看你 / 来回溜达 / 趴毯打盹 / 摸头互动 / 播报 AI 状态）+ 新增待确认一键「✅ 已确认」按钮"
 }

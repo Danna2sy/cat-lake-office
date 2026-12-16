@@ -380,6 +380,7 @@
             <span id="drawer-progress-badge" class="hidden px-1.5 py-0.5 rounded-md bg-amber-300/25 text-[10px] font-mono font-semibold shrink-0"></span>
           </div>
           <div class="flex items-center gap-2 shrink-0">
+            <button id="btn-confirm-waiting" type="button" class="hidden px-2.5 py-0.5 rounded-full bg-emerald-400 text-emerald-950 font-semibold text-[11px] hover:brightness-105 cursor-pointer transition shadow-sm">✅ 已确认</button>
             <button id="btn-copy-detail" type="button" class="hidden text-[11px] underline opacity-75 hover:opacity-100 cursor-pointer">复制</button>
             <a id="drawer-source-link" href="#" target="_blank" rel="noopener" class="hidden text-[11px] underline opacity-80 hover:opacity-100">↗ 打开对话</a>
           </div>
@@ -676,7 +677,7 @@
           <div class="flex items-center justify-between gap-2">
             <div>
               <div class="font-semibold opacity-95">🚀 线上热更新 · 永久免重下包</div>
-              <div id="update-status-text" class="opacity-70 text-[11px]">当前版本 v1.3.6 · 保留你的全部猫猫与配置</div>
+              <div id="update-status-text" class="opacity-70 text-[11px]">当前版本 v1.4.0 · 保留你的全部猫猫与配置</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button id="btn-check-update" type="button" class="px-2.5 py-1 rounded-lg bg-current/10 hover:bg-current/20 cursor-pointer transition">🔄 检查</button>
@@ -1306,6 +1307,7 @@
       const progBadge = document.getElementById("drawer-progress-badge");
       const srcLink = document.getElementById("drawer-source-link");
       const copyBtn = document.getElementById("btn-copy-detail");
+      const confirmBtn = document.getElementById("btn-confirm-waiting");
       const workingBox = document.getElementById("drawer-working-box");
       const workingMsg = document.getElementById("drawer-working-msg");
       const detailEl = document.getElementById("drawer-detail");
@@ -1315,6 +1317,10 @@
       const nodesBox = document.getElementById("drawer-nodes-box");
       const nodesCount = document.getElementById("drawer-nodes-count");
       const nodesList = document.getElementById("drawer-nodes-list");
+
+      if (confirmBtn) {
+        confirmBtn.classList.toggle("hidden", cat.status !== "waiting");
+      }
 
       if (cat.lastStage) {
         stageBadge.textContent = cat.lastStage;
@@ -1987,6 +1993,31 @@
       const list = Array.isArray(cat?.lastChoices) ? cat.lastChoices : [];
       if (!list.length) return;
       copyTextWithToast(list.join("\n"), `📋 已复制全部 ${list.length} 条选项`);
+    });
+
+    document.getElementById("btn-confirm-waiting")?.addEventListener("click", async () => {
+      const cat = cats.find(c => c.id === selectedCatId);
+      if (!cat) return;
+      cat.status = "done";
+      cat.manualOverride = true;
+      cat.msg = "主人已确认完毕，本喵收工啦 ✅";
+      saveCats();
+      renderRafts();
+      openCatDrawer(cat.id, false, false);
+      playChime(783.99);
+      showToast(`✅ 已确认「${cat.name}」，提醒已消除！`);
+      if (liveHubConnected) {
+        fetch("/api/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            cat: cat.id,
+            status: "done",
+            msg: "主人已确认完毕，本喵收工啦 ✅",
+            source: "ui-confirm"
+          })
+        }).catch(() => {});
+      }
     });
 
     document.getElementById("btn-copy-detail")?.addEventListener("click", () => {
