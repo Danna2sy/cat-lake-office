@@ -670,7 +670,7 @@
           <div class="flex items-center justify-between gap-2">
             <div>
               <div class="font-semibold opacity-95">🚀 线上热更新 · 永久免重下包</div>
-              <div id="update-status-text" class="opacity-70 text-[11px]">当前版本 v1.3.0 · 保留你的全部猫猫与配置</div>
+              <div id="update-status-text" class="opacity-70 text-[11px]">当前版本 v1.3.3 · 保留你的全部猫猫与配置</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button id="btn-check-update" type="button" class="px-2.5 py-1 rounded-lg bg-current/10 hover:bg-current/20 cursor-pointer transition">🔄 检查</button>
@@ -2296,6 +2296,11 @@
         es.addEventListener("updated", (ev) => {
           try {
             const info = JSON.parse(ev.data || "{}");
+            if (info.appRestarting) {
+              showToast(`🚀 正在自动升级 .app 本体到 v${info.newVersion || "最新版"} 并无缝重启，几秒后自动回来...`);
+              try { window.webkit?.messageHandlers?.catHost?.postMessage({ type: "appRestarting" }); } catch (e) {}
+              return;
+            }
             showToast(`✨ 已热更新到 v${info.newVersion || "最新版"}，正在自动刷新...`);
           } catch (e) {
             showToast("✨ 已热更新到最新版，正在自动刷新...");
@@ -2308,7 +2313,7 @@
       }
     }
 
-    // Online Hot-Update UI (GitHub Plan 1)
+    // Online Hot-Update UI (GitHub Plan 1 + Native .app Self-Updater)
     const btnTopUpdate = document.getElementById("btn-online-update");
     const topUpdateLabel = document.getElementById("online-update-label");
     const updateStatusText = document.getElementById("update-status-text");
@@ -2317,7 +2322,7 @@
 
     async function checkOnlineUpdateUI(silent = false) {
       if (!liveHubConnected) {
-        if (!silent) showToast("请先在 Mac 运行 start-mac.command 后再检查线上更新");
+        if (!silent) showToast("请先在 Mac 启动猫猫兵团后再检查线上更新");
         return;
       }
       if (!silent && btnCheckUpdate) btnCheckUpdate.textContent = "检查中...";
@@ -2328,8 +2333,9 @@
           btnTopUpdate.classList.remove("hidden");
           btnTopUpdate.classList.add("flex");
           btnApplyUpdate.classList.remove("hidden");
-          updateStatusText.textContent = `✨ 发现新版 v${res.latestVersion}（当前 v${res.currentVersion}）：${res.notes || "包含最新体验优化"}`;
-          if (!silent) showToast(`✨ 发现新版本 v${res.latestVersion}，可一键线上更新！`);
+          const shellTag = res.needsAppBinaryUpdate ? "（含 .app 原生壳自动升级重启）" : "";
+          updateStatusText.textContent = `✨ 发现新版 v${res.latestVersion}${shellTag}：${res.notes || "包含最新体验优化"}`;
+          if (!silent) showToast(`✨ 发现新版本 v${res.latestVersion}${shellTag}，可一键线上更新！`);
         } else if (res.ok) {
           btnTopUpdate.classList.add("hidden");
           btnTopUpdate.classList.remove("flex");
@@ -2353,10 +2359,13 @@
       }
       if (btnApplyUpdate) btnApplyUpdate.textContent = "更新中...";
       if (topUpdateLabel) topUpdateLabel.textContent = "更新中...";
-      showToast("⬇️ 正在从 GitHub 拉取最新版（保留你的所有猫猫配置）...");
+      showToast("⬇️ 正在从 GitHub 拉取最新版（若含 .app 原生壳升级将自动下载并重启，保留全部配置）...");
       try {
         const res = await fetch("/api/update/apply", { method: "POST", body: "{}" }).then(r => r.json());
-        if (res.ok) {
+        if (res.ok && res.appRestarting) {
+          showToast(`🚀 正在自动升级 .app 本体到 v${res.newVersion || "最新版"} 并无缝重启，几秒后自动回来...`);
+          try { window.webkit?.messageHandlers?.catHost?.postMessage({ type: "appRestarting" }); } catch (e) {}
+        } else if (res.ok) {
           showToast(`✅ 已更新到 v${res.newVersion}！正在自动刷新页面...`);
           setTimeout(() => location.reload(), 1800);
         } else {

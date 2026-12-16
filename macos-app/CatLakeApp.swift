@@ -304,6 +304,11 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 proc.executableURL = URL(fileURLWithPath: py)
                 proc.arguments = [serverScript, "--port", "\(self.port)"]
                 proc.currentDirectoryURL = self.supportDir
+                var env = ProcessInfo.processInfo.environment
+                env["CAT_LAKE_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
+                let bundleVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.3.3"
+                env["CAT_LAKE_APP_VERSION"] = bundleVer
+                proc.environment = env
                 if let lh = logHandle {
                     proc.standardOutput = lh
                     proc.standardError = lh
@@ -394,6 +399,13 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             let active = body["active"] as? Bool ?? false
             DispatchQueue.main.async {
                 self.setWallpaperOverlayElevated(active)
+            }
+        } else if type == "appRestarting" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                if let proc = self.serverProcess, proc.isRunning {
+                    proc.terminate()
+                }
+                NSApplication.shared.terminate(nil)
             }
         }
     }
@@ -1028,6 +1040,7 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                   let raw = data,
                   let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { return }
             let hasUpd = obj["hasUpdate"] as? Bool ?? false
+            let needsApp = obj["needsAppBinaryUpdate"] as? Bool ?? false
             let latest = obj["latestVersion"] as? String
             let current = obj["currentVersion"] as? String
             DispatchQueue.main.async {
@@ -1039,7 +1052,10 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                     if hasUpd, let lv = latest {
                         let notes = obj["notes"] as? String ?? "包含最新猫猫功能与体验优化"
                         alert.messageText = "✨ 发现新版本 v\(lv)"
-                        alert.informativeText = "当前版本：v\(self.currentVersion)\n更新说明：\(notes)\n\n点击「立即更新」将自动在线拉取新版并刷新湖畔副屏（你的所有猫猫配置完整保留）。"
+                        let actionDesc = needsApp
+                            ? "本次包含 .app 原生壳升级：点击「立即更新」将自动下载新版 .app 并无缝重启（所有猫猫与配置完整保留）。"
+                            : "点击「立即更新」将自动在线拉取新版并刷新湖畔副屏（你的所有猫猫配置完整保留）。"
+                        alert.informativeText = "当前版本：v\(self.currentVersion)\n更新说明：\(notes)\n\n\(actionDesc)"
                         alert.addButton(withTitle: "立即更新")
                         alert.addButton(withTitle: "稍后再说")
                         if alert.runModal() == .alertFirstButtonReturn {
@@ -1058,7 +1074,7 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     @objc private func triggerOnlineUpdate() {
         guard let url = URL(string: "\(hubURL)/api/update/apply") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 30.0)
+        var req = URLRequest(url: url, timeoutInterval: 95.0)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = "{}".data(using: .utf8)
@@ -1067,9 +1083,21 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             guard let self = self else { return }
             let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let ok = obj?["ok"] as? Bool ?? false
+            let appRestarting = obj?["appRestarting"] as? Bool ?? false
             let newVer = obj?["newVersion"] as? String ?? ""
             let errMsg = obj?["error"] as? String ?? "请检查网络连接后重试"
             DispatchQueue.main.async {
+                if ok && appRestarting {
+                    // Server has spawned detached relauncher that swaps .app & reopens it!
+                    // Exit cleanly right away without blocking on a modal alert.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        if let proc = self.serverProcess, proc.isRunning {
+                            proc.terminate()
+                        }
+                        NSApplication.shared.terminate(nil)
+                    }
+                    return
+                }
                 NSApp.activate(ignoringOtherApps: true)
                 if ok {
                     self.availableVersion = nil

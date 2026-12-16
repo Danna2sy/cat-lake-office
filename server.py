@@ -204,9 +204,11 @@ def extract_choices_from_text(text: str) -> list[str]:
 
 def read_local_version() -> dict:
     default = {
-        "version": "1.2.0",
+        "version": "1.3.3",
+        "appVersion": "1.3.3",
         "repo": "Danna2sy/cat-lake-office",
         "branch": "main",
+        "dmgUrl": "https://github.com/Danna2sy/cat-lake-office/releases/latest/download/CatLakeOffice-macOS.dmg",
         "notes": "",
     }
     if VERSION_FILE.exists():
@@ -227,7 +229,7 @@ def parse_semver(ver: str) -> tuple[int, ...]:
 def fetch_url_bytes(url: str, timeout: int = 12) -> bytes:
     """Fetch remote URL with urllib and automatic macOS curl fallback (handles macOS Python SSL certs)."""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "cat-lake-office-updater/1.2"})
+        req = urllib.request.Request(url, headers={"User-Agent": "cat-lake-office-updater/1.3"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
     except Exception:
@@ -239,21 +241,61 @@ def fetch_url_bytes(url: str, timeout: int = 12) -> bytes:
         return res.stdout
 
 
+def detect_running_app_bundle() -> str:
+    env_path = os.environ.get("CAT_LAKE_APP_BUNDLE_PATH", "").strip()
+    if env_path and env_path.endswith(".app") and os.path.isdir(env_path):
+        return env_path
+    for cand in ("/Applications/昭言的猫猫兵团.app", os.path.expanduser("~/Applications/昭言的猫猫兵团.app")):
+        if os.path.isdir(cand):
+            return cand
+    return ""
+
+
+def read_installed_app_version(app_dst: str, fallback: str) -> str:
+    env_ver = os.environ.get("CAT_LAKE_APP_VERSION", "").strip()
+    if env_ver:
+        return env_ver
+    if app_dst:
+        plist_path = Path(app_dst) / "Contents" / "Info.plist"
+        if plist_path.is_file():
+            try:
+                import plistlib
+                info = plistlib.loads(plist_path.read_bytes())
+                ver = str(info.get("CFBundleShortVersionString") or "").strip()
+                if ver:
+                    return ver
+            except Exception:
+                pass
+    return fallback
+
+
 def check_online_update() -> dict:
     local = read_local_version()
     repo = str(local.get("repo") or "Danna2sy/cat-lake-office").strip()
     branch = str(local.get("branch") or "main").strip()
-    cur_ver = str(local.get("version") or "1.2.0").strip()
+    cur_ver = str(local.get("version") or "1.3.3").strip()
+    app_dst = detect_running_app_bundle() if sys.platform == "darwin" else ""
+    cur_app_ver = read_installed_app_version(app_dst, str(local.get("appVersion") or cur_ver).strip())
     raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/version.json?t={int(time.time())}"
     try:
         remote = json.loads(fetch_url_bytes(raw_url, timeout=8).decode("utf-8"))
         latest_ver = str(remote.get("version") or cur_ver).strip()
-        has_update = parse_semver(latest_ver) > parse_semver(cur_ver)
+        latest_app_ver = str(remote.get("appVersion") or latest_ver).strip()
+        dmg_url = str(
+            remote.get("dmgUrl")
+            or f"https://github.com/{repo}/releases/latest/download/CatLakeOffice-macOS.dmg"
+        ).strip()
+        needs_app_binary = bool(app_dst) and (parse_semver(latest_app_ver) > parse_semver(cur_app_ver))
+        has_update = (parse_semver(latest_ver) > parse_semver(cur_ver)) or needs_app_binary
         return {
             "ok": True,
             "currentVersion": cur_ver,
             "latestVersion": latest_ver,
+            "currentAppVersion": cur_app_ver,
+            "latestAppVersion": latest_app_ver,
+            "needsAppBinaryUpdate": needs_app_binary,
             "hasUpdate": has_update,
+            "dmgUrl": dmg_url,
             "notes": str(remote.get("notes") or ""),
             "repo": repo,
             "branch": branch,
@@ -263,18 +305,101 @@ def check_online_update() -> dict:
             "ok": False,
             "currentVersion": cur_ver,
             "latestVersion": cur_ver,
+            "currentAppVersion": cur_app_ver,
+            "latestAppVersion": cur_app_ver,
+            "needsAppBinaryUpdate": False,
             "hasUpdate": False,
             "error": f"检查线上更新失败：{exc}",
             "repo": repo,
         }
 
 
+def apply_app_bundle_self_update(hub: "OfficeHub", dmg_url: str, latest_ver: str, app_dst: str) -> dict:
+    """Download latest macOS DMG, atomically replace the .app bundle, clear quarantine, and auto-relaunch!"""
+    work_dir = Path(tempfile.mkdtemp(prefix="cat_lake_app_upd_"))
+    dmg_path = work_dir / "CatLakeOffice.dmg"
+    mnt_dir = work_dir / "mnt"
+    mnt_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["curl", "-fsSL", "--max-time", "90", dmg_url, "-o", str(dmg_path)], check=True)
+        subprocess.run(
+            ["hdiutil", "attach", str(dmg_path), "-mountpoint", str(mnt_dir), "-nobrowse", "-quiet"],
+            check=True,
+        )
+        apps = [p for p in mnt_dir.iterdir() if p.is_dir() and p.name.endswith(".app")]
+        if not apps:
+            subprocess.run(["hdiutil", "detach", str(mnt_dir), "-quiet"], check=False)
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return {"ok": False, "error": "安装包内未找到 .app 文件"}
+        src_app = apps[0]
+
+        script_path = work_dir / "relaunch.sh"
+        # Quote safely via shlex-style single quotes
+        def sq(s: str) -> str:
+            return "'" + s.replace("'", "'\"'\"'") + "'"
+
+        script_body = (
+            "#!/bin/bash\n"
+            "set -e\n"
+            f"SRC_APP={sq(str(src_app))}\n"
+            f"APP_DST={sq(str(app_dst))}\n"
+            f"MNT_DIR={sq(str(mnt_dir))}\n"
+            f"WORK_DIR={sq(str(work_dir))}\n"
+            "sleep 1.2\n"
+            'pkill -x "CatLakeOffice" 2>/dev/null || true\n'
+            "sleep 0.5\n"
+            'TMP_NEW="${APP_DST}.new"\n'
+            'rm -rf "$TMP_NEW"\n'
+            'cp -R "$SRC_APP" "$TMP_NEW"\n'
+            'xattr -dr com.apple.quarantine "$TMP_NEW" 2>/dev/null || true\n'
+            'rm -rf "$APP_DST"\n'
+            'mv "$TMP_NEW" "$APP_DST"\n'
+            'hdiutil detach "$MNT_DIR" -quiet 2>/dev/null || true\n'
+            'rm -rf "$WORK_DIR"\n'
+            'open "$APP_DST"\n'
+        )
+        script_path.write_text(script_body, encoding="utf-8")
+        os.chmod(script_path, 0o755)
+
+        hub.broadcast("updated", {"newVersion": latest_ver, "appRestarting": True})
+        subprocess.Popen(
+            ["/bin/bash", str(script_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        # Gracefully exit server shortly after sending JSON reply so new .app starts cleanly
+        threading.Thread(target=lambda: (time.sleep(0.9), os._exit(0)), daemon=True).start()
+        return {
+            "ok": True,
+            "newVersion": latest_ver,
+            "appRestarting": True,
+            "message": f"正在自动替换新版 .app (v{latest_ver}) 并重启...",
+        }
+    except Exception as exc:
+        subprocess.run(["hdiutil", "detach", str(mnt_dir), "-quiet"], check=False)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return {"ok": False, "error": f"自动更新 .app 本体失败：{exc}"}
+
+
 def apply_online_update(hub: "OfficeHub") -> dict:
     local = read_local_version()
     repo = str(local.get("repo") or "Danna2sy/cat-lake-office").strip()
     branch = str(local.get("branch") or "main").strip()
-    zip_url = f"https://github.com/{repo}/archive/refs/heads/{branch}.zip"
 
+    # Check if native macOS .app binary itself needs a full seamless self-update!
+    chk = check_online_update()
+    if sys.platform == "darwin" and chk.get("ok") and chk.get("needsAppBinaryUpdate"):
+        app_dst = detect_running_app_bundle()
+        if app_dst and os.access(os.path.dirname(app_dst), os.W_OK):
+            return apply_app_bundle_self_update(
+                hub,
+                chk.get("dmgUrl") or f"https://github.com/{repo}/releases/latest/download/CatLakeOffice-macOS.dmg",
+                chk.get("latestVersion") or local.get("version") or "1.3.3",
+                app_dst,
+            )
+
+    zip_url = f"https://github.com/{repo}/archive/refs/heads/{branch}.zip"
     old_server_bytes = (BASE_DIR / "server.py").read_bytes() if (BASE_DIR / "server.py").exists() else b""
     tmp_dir = Path(tempfile.mkdtemp(prefix="cat_lake_upd_"))
     try:
@@ -292,7 +417,7 @@ def apply_online_update(hub: "OfficeHub") -> dict:
         if not (src_root / "server.py").is_file() or not (src_root / "public" / "index.html").is_file():
             return {"ok": False, "error": "更新包缺少核心文件，已中止覆盖"}
 
-        # Copy all updated files EXCEPT user's `data/` directory (preserves state.json, config.json, compiled binary!)
+        # Copy all updated files EXCEPT user's `data/` directory (preserves state.json, config.json!)
         updated_files = 0
         for root, dirs, files in os.walk(src_root):
             rel_root = Path(root).relative_to(src_root)
@@ -316,7 +441,7 @@ def apply_online_update(hub: "OfficeHub") -> dict:
                     pass
 
         new_info = read_local_version()
-        new_ver = str(new_info.get("version") or local.get("version") or "1.2.0")
+        new_ver = str(new_info.get("version") or local.get("version") or "1.3.3")
         new_server_bytes = (BASE_DIR / "server.py").read_bytes() if (BASE_DIR / "server.py").exists() else b""
         server_changed = new_server_bytes != old_server_bytes
 
@@ -337,6 +462,7 @@ def apply_online_update(hub: "OfficeHub") -> dict:
             "newVersion": new_ver,
             "updatedFiles": updated_files,
             "serverRestarting": server_changed,
+            "appRestarting": False,
             "notes": str(new_info.get("notes") or ""),
         }
     except Exception as exc:
