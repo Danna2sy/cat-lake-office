@@ -1,0 +1,1049 @@
+import Cocoa
+import Foundation
+import WebKit
+
+struct CatState {
+    let id: String
+    let name: String
+    let role: String
+    let status: String
+    let msg: String
+    let stage: String
+    let prevResult: String
+    let choices: [String]
+}
+
+final class CatOfficeWindow: NSWindow {
+    var allowKeyFocus: Bool = true
+    override var canBecomeKey: Bool { allowKeyFocus }
+    override var canBecomeMain: Bool { allowKeyFocus }
+}
+
+final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+    private let port: Int = 8765
+    private var hubURL: String { "http://127.0.0.1:\(port)" }
+    private let launchAgentLabel = "com.zhaoyan.catlakeoffice"
+
+    private var supportDir: URL!
+    private var iconsDir: URL!
+    private var serverProcess: Process?
+
+    private var statusItem: NSStatusItem!
+    private var menu: NSMenu!
+    private var officeWindow: CatOfficeWindow?
+    private var webView: WKWebView?
+
+    private var animTimer: Timer?
+    private var pollTimer: Timer?
+    private var updateTimer: Timer?
+
+    private var currentMode: String = "idle" // working | waiting | idle
+    private var frameIndex: Int = 0
+    private var workingCount: Int = 0
+    private var studioName: String = "昭言的猫猫兵团"
+    private var cats: [CatState] = []
+    private var serverOnline: Bool = false
+
+    private var availableVersion: String? = nil
+    private var currentVersion: String = "1.3.0"
+    private var imageCache: [String: NSImage] = [:]
+
+    // MARK: - Persisted Preferences
+    private var useMonoIcons: Bool {
+        get { UserDefaults.standard.bool(forKey: "cat_menubar_mono") }
+        set { UserDefaults.standard.set(newValue, forKey: "cat_menubar_mono") }
+    }
+
+    private var showWaitingLabel: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: "cat_menubar_wait_label") == nil { return true }
+            return UserDefaults.standard.bool(forKey: "cat_menubar_wait_label")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "cat_menubar_wait_label") }
+    }
+
+    private var displayMode: String {
+        // "wallpaper" or "window"
+        get { UserDefaults.standard.string(forKey: "cat_display_mode") ?? "wallpaper" }
+        set { UserDefaults.standard.set(newValue, forKey: "cat_display_mode") }
+    }
+
+    private var preferredScreenIndex: Int {
+        // -1 means auto (secondary screen if present, else main screen)
+        get {
+            if UserDefaults.standard.object(forKey: "cat_screen_index") == nil { return -1 }
+            return UserDefaults.standard.integer(forKey: "cat_screen_index")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "cat_screen_index") }
+    }
+
+    private var wallpaperInteractive: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: "cat_wallpaper_interactive") == nil { return true }
+            return UserDefaults.standard.bool(forKey: "cat_wallpaper_interactive")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "cat_wallpaper_interactive") }
+    }
+
+    private var lakeVisible: Bool = true
+
+    // MARK: - Lifecycle
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupSupportDirectory()
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+
+        preloadIcons()
+        renderFrame()
+        restartAnimationTimer()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+
+        startLocalHubAndShowWindow()
+
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: true) { [weak self] _ in
+            self?.pollHubState()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 9.0) { [weak self] in
+            self?.checkOnlineUpdate(silent: true)
+        }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in
+            self?.checkOnlineUpdate(silent: true)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let proc = serverProcess, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        lakeVisible = true
+        showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
+        return true
+    }
+
+    // MARK: - Support Directory & Payload Sync
+    private func parseSemver(_ v: String) -> [Int] {
+        let parts = v.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        return parts.isEmpty ? [0] : parts
+    }
+
+    private func isSemverNewer(_ candidate: String, than base: String) -> Bool {
+        let a = parseSemver(candidate)
+        let b = parseSemver(base)
+        let n = max(a.count, b.count)
+        for i in 0..<n {
+            let av = i < a.count ? a[i] : 0
+            let bv = i < b.count ? b[i] : 0
+            if av != bv { return av > bv }
+        }
+        return false
+    }
+
+    private func readVersionString(at dir: URL) -> String? {
+        let file = dir.appendingPathComponent("version.json")
+        guard let data = try? Data(contentsOf: file),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ver = obj["version"] as? String else {
+            return nil
+        }
+        return ver
+    }
+
+    private func setupSupportDirectory() {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        supportDir = appSupport.appendingPathComponent("CatLakeOffice", isDirectory: true)
+        try? fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
+
+        // Sync bundled server/ payload on first launch or when app bundle has a newer version (never overwrites data/)
+        if let resPath = Bundle.main.resourcePath {
+            let bundledServer = URL(fileURLWithPath: resPath).appendingPathComponent("server", isDirectory: true)
+            if fm.fileExists(atPath: bundledServer.path) {
+                let bundledVer = readVersionString(at: bundledServer) ?? "1.3.0"
+                let existingVer = readVersionString(at: supportDir)
+                let needsSync = !fm.fileExists(atPath: supportDir.appendingPathComponent("server.py").path)
+                    || existingVer == nil
+                    || isSemverNewer(bundledVer, than: existingVer!)
+
+                if needsSync {
+                    copyTreePreservingData(from: bundledServer, to: supportDir)
+                }
+            }
+        }
+
+        // One-time migration from legacy ~/Desktop/cat-lake-office/data if Support data/state.json doesn't exist yet
+        let dataDir = supportDir.appendingPathComponent("data", isDirectory: true)
+        try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        let stateFile = dataDir.appendingPathComponent("state.json")
+        if !fm.fileExists(atPath: stateFile.path) {
+            let legacyData = fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Desktop/cat-lake-office/data", isDirectory: true)
+            if fm.fileExists(atPath: legacyData.appendingPathComponent("state.json").path) {
+                for fn in ["state.json", "config.json"] {
+                    let src = legacyData.appendingPathComponent(fn)
+                    let dst = dataDir.appendingPathComponent(fn)
+                    if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: src, to: dst)
+                    }
+                }
+            }
+        }
+
+        currentVersion = readVersionString(at: supportDir) ?? "1.3.0"
+        iconsDir = supportDir.appendingPathComponent("menubar/icons", isDirectory: true)
+    }
+
+    private func copyTreePreservingData(from srcRoot: URL, to dstRoot: URL) {
+        let fm = FileManager.default
+        let stdSrc = srcRoot.standardizedFileURL
+        let prefix = stdSrc.path.hasSuffix("/") ? stdSrc.path : stdSrc.path + "/"
+        guard let enumerator = fm.enumerator(
+            at: stdSrc,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        for case let srcURL as URL in enumerator {
+            let stdItem = srcURL.standardizedFileURL.path
+            guard stdItem.hasPrefix(prefix) else { continue }
+            let relPath = String(stdItem.dropFirst(prefix.count))
+            if relPath == "data" || relPath.hasPrefix("data/") || relPath.contains("__pycache__") {
+                continue
+            }
+            let dstURL = dstRoot.appendingPathComponent(relPath)
+            let isDir = (try? srcURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir {
+                try? fm.createDirectory(at: dstURL, withIntermediateDirectories: true)
+            } else {
+                try? fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: dstURL.path) {
+                    try? fm.removeItem(at: dstURL)
+                }
+                try? fm.copyItem(at: srcURL, to: dstURL)
+            }
+        }
+    }
+
+    // MARK: - Embedded Silent Local Hub (server.py)
+    private func findPython3() -> String? {
+        let fm = FileManager.default
+        let candidates = [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3"
+        ]
+        for path in candidates {
+            if fm.isExecutableFile(atPath: path) {
+                let check = Process()
+                check.executableURL = URL(fileURLWithPath: path)
+                check.arguments = ["-c", "import sys; assert sys.version_info >= (3, 8)"]
+                check.standardOutput = Pipe()
+                check.standardError = Pipe()
+                if (try? check.run()) != nil {
+                    check.waitUntilExit()
+                    if check.terminationStatus == 0 {
+                        return path
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func isHubHealthySync() -> Bool {
+        guard let url = URL(string: "\(hubURL)/api/health") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: 0.6)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession.shared.dataTask(with: req) { _, resp, err in
+            if err == nil, let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 0.8)
+        return ok
+    }
+
+    private func startLocalHubAndShowWindow() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+
+            if !self.isHubHealthySync() {
+                guard let py = self.findPython3() else {
+                    DispatchQueue.main.async {
+                        let alert = NSAlert()
+                        alert.messageText = "需要系统 Python 3 运行环境"
+                        alert.informativeText = "未检测到可用的 Python 3。请点击系统提示安装 Apple 命令行开发者工具（或在终端执行 xcode-select --install）后重新打开「昭言的猫猫兵团」。"
+                        alert.addButton(withTitle: "知道了")
+                        alert.runModal()
+                    }
+                    return
+                }
+
+                let serverScript = self.supportDir.appendingPathComponent("server.py").path
+                let logPath = self.supportDir.appendingPathComponent("data/server.log")
+                FileManager.default.createFile(atPath: logPath.path, contents: nil)
+                let logHandle = try? FileHandle(forWritingTo: logPath)
+                logHandle?.seekToEndOfFile()
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: py)
+                proc.arguments = [serverScript, "--port", "\(self.port)"]
+                proc.currentDirectoryURL = self.supportDir
+                if let lh = logHandle {
+                    proc.standardOutput = lh
+                    proc.standardError = lh
+                }
+                do {
+                    try proc.run()
+                    self.serverProcess = proc
+                } catch {
+                    DispatchQueue.main.async {
+                        let alert = NSAlert()
+                        alert.messageText = "本地状态服务启动失败"
+                        alert.informativeText = "\(error.localizedDescription)"
+                        alert.runModal()
+                    }
+                    return
+                }
+
+                // Wait up to 6s for /api/health
+                for _ in 0..<30 {
+                    if self.isHubHealthySync() { break }
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.pollHubState()
+                self.buildAndShowOfficeWindow()
+            }
+        }
+    }
+
+    // MARK: - Native WKWebView Window (Wallpaper Layer <-> Floating Window)
+    private func resolveTargetScreen() -> NSScreen {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return NSScreen.main! }
+        let idx = preferredScreenIndex
+        if idx >= 0 && idx < screens.count {
+            return screens[idx]
+        }
+        // Auto mode: prefer secondary monitor when plugged in, else primary!
+        return screens.count > 1 ? screens[1] : screens[0]
+    }
+
+    private func ensureWebView() -> WKWebView {
+        if let existing = webView { return existing }
+        let cfg = WKWebViewConfiguration()
+        cfg.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.setValue(false, forKey: "drawsBackground")
+        wv.autoresizingMask = [.width, .height]
+        webView = wv
+        if let url = URL(string: hubURL) {
+            wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+        return wv
+    }
+
+    private func buildAndShowOfficeWindow() {
+        let wv = ensureWebView()
+        officeWindow?.orderOut(nil)
+        officeWindow?.contentView = nil
+        officeWindow = nil
+
+        let targetScreen = resolveTargetScreen()
+        let isWallpaper = (displayMode == "wallpaper")
+
+        let win: CatOfficeWindow
+        if isWallpaper {
+            win = CatOfficeWindow(
+                contentRect: targetScreen.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.setFrame(targetScreen.frame, display: true)
+            // Sit cleanly above macOS static wallpaper and below desktop icons & normal app windows!
+            win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+            win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+            win.backgroundColor = NSColor(red: 0.08, green: 0.14, blue: 0.22, alpha: 1.0)
+            win.isOpaque = true
+            win.hasShadow = false
+            win.isMovable = false
+            win.ignoresMouseEvents = !wallpaperInteractive
+            win.allowKeyFocus = wallpaperInteractive
+        } else {
+            let vf = targetScreen.visibleFrame
+            let w = min(1360.0, max(960.0, vf.width * 0.82))
+            let h = min(820.0, max(600.0, vf.height * 0.82))
+            let rect = NSRect(
+                x: vf.midX - w / 2.0,
+                y: vf.midY - h / 2.0,
+                width: w,
+                height: h
+            )
+            win = CatOfficeWindow(
+                contentRect: rect,
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = studioName
+            win.titlebarAppearsTransparent = true
+            win.titleVisibility = .hidden
+            win.level = .normal
+            win.collectionBehavior = [.fullScreenPrimary]
+            win.isReleasedWhenClosed = false
+            win.ignoresMouseEvents = false
+            win.allowKeyFocus = true
+            win.delegate = self
+        }
+
+        wv.frame = NSRect(origin: .zero, size: win.frame.size)
+        win.contentView = wv
+        officeWindow = win
+
+        if lakeVisible {
+            if isWallpaper {
+                win.orderBack(nil)
+            } else {
+                win.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    private func showOrRefreshOfficeWindow(bringToFrontIfWindow: Bool) {
+        if officeWindow == nil {
+            buildAndShowOfficeWindow()
+            return
+        }
+        guard let win = officeWindow else { return }
+        lakeVisible = true
+        if displayMode == "wallpaper" {
+            let sc = resolveTargetScreen()
+            win.setFrame(sc.frame, display: true)
+            win.ignoresMouseEvents = !wallpaperInteractive
+            win.allowKeyFocus = wallpaperInteractive
+            win.orderBack(nil)
+        } else {
+            win.makeKeyAndOrderFront(nil)
+            if bringToFrontIfWindow {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // Hide window cleanly while keeping the menu bar cat & local hub alive!
+        sender.orderOut(nil)
+        lakeVisible = false
+        return false
+    }
+
+    @objc private func handleScreenParametersChanged() {
+        if displayMode == "wallpaper", let win = officeWindow {
+            let sc = resolveTargetScreen()
+            win.setFrame(sc.frame, display: true)
+        }
+    }
+
+    // MARK: - WKUIDelegate & WKNavigationDelegate (File Uploads + External Links)
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping ([URL]?) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if let url = navigationAction.request.url {
+            let host = url.host ?? ""
+            if host != "127.0.0.1" && host != "localhost" && (url.scheme == "http" || url.scheme == "https") {
+                NSWorkspace.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    // MARK: - Menu Bar Animated Cat
+    private func preloadIcons() {
+        imageCache.removeAll()
+        let prefixes = ["color", "mono"]
+        let names = ["run_0", "run_1", "run_2", "run_3", "wait_0", "wait_1", "sleep_0", "sleep_1"]
+        for p in prefixes {
+            for n in names {
+                let key = "\(p)_\(n)"
+                let path = iconsDir.appendingPathComponent("\(key).png").path
+                if let img = NSImage(contentsOfFile: path) {
+                    img.size = NSSize(width: 28, height: 22)
+                    img.isTemplate = (p == "mono")
+                    imageCache[key] = img
+                }
+            }
+        }
+    }
+
+    private func frameSequence(for mode: String) -> [String] {
+        switch mode {
+        case "working": return ["run_0", "run_1", "run_2", "run_3"]
+        case "waiting": return ["wait_0", "wait_1"]
+        default:        return ["sleep_0", "sleep_1"]
+        }
+    }
+
+    private func frameInterval(for mode: String) -> TimeInterval {
+        switch mode {
+        case "working": return workingCount >= 2 ? 0.11 : 0.15
+        case "waiting": return 0.45
+        default:        return 0.95
+        }
+    }
+
+    private func restartAnimationTimer() {
+        animTimer?.invalidate()
+        animTimer = Timer.scheduledTimer(withTimeInterval: frameInterval(for: currentMode), repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let seq = self.frameSequence(for: self.currentMode)
+            self.frameIndex = (self.frameIndex + 1) % max(1, seq.count)
+            self.renderFrame()
+        }
+    }
+
+    private func renderFrame() {
+        guard let button = statusItem.button else { return }
+        let seq = frameSequence(for: currentMode)
+        let frameName = seq[frameIndex % max(1, seq.count)]
+        let prefix = useMonoIcons ? "mono" : "color"
+        if let img = imageCache["\(prefix)_\(frameName)"] {
+            button.image = img
+            button.imagePosition = .imageLeading
+        }
+
+        if currentMode == "waiting" && showWaitingLabel {
+            if let firstWait = cats.first(where: { $0.status == "waiting" }) {
+                let extra = firstWait.choices.isEmpty ? "" : "(\(firstWait.choices.count))"
+                button.title = " \(firstWait.name)\(extra)"
+            } else {
+                button.title = " !"
+            }
+        } else {
+            button.title = ""
+        }
+
+        switch currentMode {
+        case "waiting":
+            let names = cats.filter { $0.status == "waiting" }.map { $0.name }.joined(separator: "、")
+            button.toolTip = "\(studioName) · 🙋 \(names) 等你做决定（点击查看选项）"
+        case "working":
+            let names = cats.filter { $0.status == "working" }.map { $0.name }.joined(separator: "、")
+            button.toolTip = "\(studioName) · 🏃 \(names) 正在奔跑干活中"
+        default:
+            button.toolTip = serverOnline
+                ? "\(studioName) · 💤 猫猫们正在竹筏上打盹"
+                : "\(studioName) · 正在唤醒本地服务..."
+        }
+    }
+
+    private func pollHubState() {
+        guard let url = URL(string: "\(hubURL)/api/state") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 1.2)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+            guard let self = self else { return }
+            if err != nil || data == nil {
+                DispatchQueue.main.async {
+                    self.serverOnline = false
+                    if self.currentMode != "idle" {
+                        self.currentMode = "idle"
+                        self.frameIndex = 0
+                        self.restartAnimationTimer()
+                    }
+                    self.renderFrame()
+                }
+                return
+            }
+
+            guard let raw = data,
+                  let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { return }
+
+            let cfg = obj["config"] as? [String: Any]
+            let newStudio = (cfg?["studio_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ver = obj["version"] as? String
+            let rawCats = obj["cats"] as? [[String: Any]] ?? []
+
+            let parsed: [CatState] = rawCats.map { item in
+                CatState(
+                    id: item["id"] as? String ?? "",
+                    name: item["name"] as? String ?? "猫猫",
+                    role: item["role"] as? String ?? "",
+                    status: (item["status"] as? String ?? "idle").lowercased(),
+                    msg: item["msg"] as? String ?? "",
+                    stage: item["lastStage"] as? String ?? "",
+                    prevResult: item["lastPrevResult"] as? String ?? "",
+                    choices: item["lastChoices"] as? [String] ?? []
+                )
+            }
+
+            let hasWaiting = parsed.contains(where: { $0.status == "waiting" })
+            let workCount = parsed.filter { $0.status == "working" }.count
+            let nextMode = hasWaiting ? "waiting" : (workCount > 0 ? "working" : "idle")
+
+            DispatchQueue.main.async {
+                self.serverOnline = true
+                if let s = newStudio, !s.isEmpty {
+                    self.studioName = s
+                    if self.displayMode == "window" { self.officeWindow?.title = s }
+                }
+                if let v = ver, !v.isEmpty { self.currentVersion = v }
+                self.cats = parsed
+                let speedChanged = (nextMode == "working" && (self.workingCount >= 2) != (workCount >= 2))
+                self.workingCount = workCount
+                if nextMode != self.currentMode || speedChanged {
+                    self.currentMode = nextMode
+                    self.frameIndex = 0
+                    self.restartAnimationTimer()
+                }
+                self.renderFrame()
+            }
+        }.resume()
+    }
+
+    // MARK: - NSMenuDelegate
+    func menuWillOpen(_ menu: NSMenu) {
+        rebuildMenu()
+    }
+
+    private func truncate(_ text: String, maxLen: Int) -> String {
+        if text.count <= maxLen { return text }
+        let idx = text.index(text.startIndex, offsetBy: maxLen)
+        return String(text[..<idx]) + "…"
+    }
+
+    private func rebuildMenu() {
+        menu.removeAllItems()
+
+        let modeDesc: String
+        switch currentMode {
+        case "waiting": modeDesc = "🙋 举手等你做决定"
+        case "working": modeDesc = "🏃 \(workingCount) 只猫猫奔跑干活中"
+        default:        modeDesc = serverOnline ? "💤 全部猫猫正在打盹" : "⏳ 正在连接本地服务..."
+        }
+        let header = NSMenuItem(title: "🐾 \(studioName)  ·  \(modeDesc)", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(NSMenuItem.separator())
+
+        // Waiting cats & pending choices right at top of menu
+        let waitingCats = cats.filter { $0.status == "waiting" }
+        if !waitingCats.isEmpty {
+            for wc in waitingCats {
+                let stageSuffix = wc.stage.isEmpty ? "" : " · \(truncate(wc.stage, maxLen: 22))"
+                let titleItem = NSMenuItem(
+                    title: "🙋 \(wc.name) 等你确认\(stageSuffix)",
+                    action: #selector(openCatDrawerFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                titleItem.target = self
+                titleItem.representedObject = wc.id
+                menu.addItem(titleItem)
+
+                if !wc.prevResult.isEmpty {
+                    let prevItem = NSMenuItem(
+                        title: "   ✅ 上轮：\(truncate(wc.prevResult, maxLen: 34))",
+                        action: nil,
+                        keyEquivalent: ""
+                    )
+                    prevItem.isEnabled = false
+                    menu.addItem(prevItem)
+                }
+
+                for ch in wc.choices.prefix(6) {
+                    let chItem = NSMenuItem(
+                        title: "   📋 \(truncate(ch, maxLen: 36))",
+                        action: #selector(copyChoiceText(_:)),
+                        keyEquivalent: ""
+                    )
+                    chItem.target = self
+                    chItem.representedObject = ch
+                    chItem.toolTip = "点击复制此条目，直接粘回豆包/Gemini 回复"
+                    menu.addItem(chItem)
+                }
+            }
+            menu.addItem(NSMenuItem.separator())
+        }
+
+        // All cats status overview
+        for c in cats {
+            let icon: String
+            switch c.status {
+            case "working": icon = "⚡"
+            case "waiting": icon = "❗"
+            case "done":    icon = "✅"
+            default:        icon = "💤"
+            }
+            let summary = c.msg.isEmpty ? c.role : truncate(c.msg, maxLen: 24)
+            let item = NSMenuItem(
+                title: "\(icon) \(c.name)（\(c.role)）· \(summary)",
+                action: #selector(openCatDrawerFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = c.id
+            menu.addItem(item)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Display Mode: Wallpaper Layer <-> Floating Window
+        let isWall = (displayMode == "wallpaper")
+        let switchModeItem = NSMenuItem(
+            title: isWall ? "🪟 切换为：独立悬浮窗口（方便编辑设置）" : "🖼️ 切换为：副屏动态壁纸层（不挡任何窗口）",
+            action: #selector(toggleDisplayMode),
+            keyEquivalent: "w"
+        )
+        switchModeItem.target = self
+        menu.addItem(switchModeItem)
+
+        // Screen selector submenu
+        let screenRoot = NSMenuItem(title: "🖥️ 显示屏幕选择", action: nil, keyEquivalent: "")
+        let screenSub = NSMenu()
+        let autoItem = NSMenuItem(title: "自动选择（优先副屏，无副屏则主屏）", action: #selector(selectScreenIndex(_:)), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.tag = -1
+        autoItem.state = (preferredScreenIndex == -1) ? .on : .off
+        screenSub.addItem(autoItem)
+        screenSub.addItem(NSMenuItem.separator())
+
+        for (i, sc) in NSScreen.screens.enumerated() {
+            let role = (i == 0) ? "主屏" : "副屏 \(i)"
+            let w = Int(sc.frame.width)
+            let h = Int(sc.frame.height)
+            let sItem = NSMenuItem(title: "显示器 \(i + 1)（\(role) · \(w)×\(h)）", action: #selector(selectScreenIndex(_:)), keyEquivalent: "")
+            sItem.target = self
+            sItem.tag = i
+            sItem.state = (preferredScreenIndex == i) ? .on : .off
+            screenSub.addItem(sItem)
+        }
+        screenRoot.submenu = screenSub
+        menu.addItem(screenRoot)
+
+        if isWall {
+            let interItem = NSMenuItem(title: "🖱️ 壁纸层允许点击猫猫交互", action: #selector(toggleWallpaperInteractive), keyEquivalent: "")
+            interItem.target = self
+            interItem.state = wallpaperInteractive ? .on : .off
+            menu.addItem(interItem)
+        }
+
+        let visItem = NSMenuItem(
+            title: lakeVisible ? "🙈 暂时隐藏湖畔画面" : "🌊 显示湖畔画面",
+            action: #selector(toggleLakeVisibility),
+            keyEquivalent: ""
+        )
+        visItem.target = self
+        menu.addItem(visItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Appearance & Launch at Login
+        let styleTitle = useMonoIcons ? "🎨 切换菜单栏图标：🧡 彩色小橘猫" : "🎨 切换菜单栏图标：⚫ 极简黑白模板"
+        let styleItem = NSMenuItem(title: styleTitle, action: #selector(toggleIconStyle), keyEquivalent: "")
+        styleItem.target = self
+        menu.addItem(styleItem)
+
+        let labelItem = NSMenuItem(title: "🏷️ 等待决策时在顶部显示猫名", action: #selector(toggleWaitingLabel), keyEquivalent: "")
+        labelItem.target = self
+        labelItem.state = showWaitingLabel ? .on : .off
+        menu.addItem(labelItem)
+
+        let loginItem = NSMenuItem(title: "🚀 开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = isLaunchAtLoginEnabled() ? .on : .off
+        menu.addItem(loginItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Integration helpers (permanent paths inside ~/Library/Application Support/CatLakeOffice/)
+        let extItem = NSMenuItem(title: "📂 打开 Chrome 扩展文件夹（接 Gemini / 豆包网页）", action: #selector(revealChromeExtensionDir), keyEquivalent: "")
+        extItem.target = self
+        menu.addItem(extItem)
+
+        let mcpItem = NSMenuItem(title: "📋 复制豆包工作 MCP 脚本路径", action: #selector(copyMcpBridgePath), keyEquivalent: "")
+        mcpItem.target = self
+        menu.addItem(mcpItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        if let newVer = availableVersion {
+            let updItem = NSMenuItem(title: "✨ 发现新版本 v\(newVer) · 一键线上更新", action: #selector(triggerOnlineUpdate), keyEquivalent: "")
+            updItem.target = self
+            menu.addItem(updItem)
+        } else {
+            let chkItem = NSMenuItem(title: "🔄 检查线上更新（当前 v\(currentVersion)）", action: #selector(checkOnlineUpdateFromMenu), keyEquivalent: "")
+            chkItem.target = self
+            menu.addItem(chkItem)
+        }
+
+        let quitItem = NSMenuItem(title: "🚪 退出猫猫兵团", action: #selector(quitAll), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+    }
+
+    // MARK: - Menu Actions
+    @objc private func openCatDrawerFromMenu(_ sender: NSMenuItem) {
+        lakeVisible = true
+        if displayMode == "wallpaper" && !wallpaperInteractive {
+            // Pop into floating window temporarily if wallpaper is passive so user can read the drawer
+            displayMode = "window"
+            buildAndShowOfficeWindow()
+        } else {
+            showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
+        }
+        if let catId = sender.representedObject as? String, !catId.isEmpty {
+            let safeId = catId.replacingOccurrences(of: "'", with: "\\'")
+            webView?.evaluateJavaScript("if (typeof openCatDrawer === 'function') openCatDrawer('\(safeId)', true, false);", completionHandler: nil)
+        }
+    }
+
+    @objc private func toggleDisplayMode() {
+        displayMode = (displayMode == "wallpaper") ? "window" : "wallpaper"
+        lakeVisible = true
+        buildAndShowOfficeWindow()
+    }
+
+    @objc private func selectScreenIndex(_ sender: NSMenuItem) {
+        preferredScreenIndex = sender.tag
+        lakeVisible = true
+        buildAndShowOfficeWindow()
+    }
+
+    @objc private func toggleWallpaperInteractive() {
+        wallpaperInteractive = !wallpaperInteractive
+        if displayMode == "wallpaper", let win = officeWindow {
+            win.ignoresMouseEvents = !wallpaperInteractive
+            win.allowKeyFocus = wallpaperInteractive
+        }
+    }
+
+    @objc private func toggleLakeVisibility() {
+        lakeVisible = !lakeVisible
+        if lakeVisible {
+            showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
+        } else {
+            officeWindow?.orderOut(nil)
+        }
+    }
+
+    @objc private func toggleIconStyle() {
+        useMonoIcons = !useMonoIcons
+        renderFrame()
+    }
+
+    @objc private func toggleWaitingLabel() {
+        showWaitingLabel = !showWaitingLabel
+        renderFrame()
+    }
+
+    @objc private func copyChoiceText(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+
+    @objc private func revealChromeExtensionDir() {
+        let extDir = supportDir.appendingPathComponent("chrome-extension", isDirectory: true)
+        NSWorkspace.shared.activateFileViewerSelecting([extDir])
+    }
+
+    @objc private func copyMcpBridgePath() {
+        let mcpPath = supportDir.appendingPathComponent("mcp_bridge.py").path
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(mcpPath, forType: .string)
+
+        let alert = NSAlert()
+        alert.messageText = "📋 已复制豆包工作 MCP 路径"
+        alert.informativeText = "命令（Command）：python3\n参数（Args）：\(mcpPath)\n\n直接粘贴进豆包工作客户端的本地 MCP 配置即可！"
+        alert.addButton(withTitle: "好的")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    // MARK: - Launch at Login (Standard macOS LaunchAgent, zero entitlement needed)
+    private func launchAgentURL() -> URL {
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
+    }
+
+    private func isLaunchAtLoginEnabled() -> Bool {
+        return FileManager.default.fileExists(atPath: launchAgentURL().path)
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        let fm = FileManager.default
+        let plistURL = launchAgentURL()
+        if fm.fileExists(atPath: plistURL.path) {
+            try? fm.removeItem(at: plistURL)
+        } else {
+            try? fm.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let appPath = Bundle.main.bundlePath
+            let plist: [String: Any] = [
+                "Label": launchAgentLabel,
+                "ProgramArguments": ["/usr/bin/open", "-a", appPath],
+                "RunAtLoad": true,
+                "KeepAlive": false
+            ]
+            if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                try? data.write(to: plistURL)
+            }
+        }
+    }
+
+    // MARK: - Sparkle-Style Online Auto-Updater
+    @objc private func checkOnlineUpdateFromMenu() {
+        checkOnlineUpdate(silent: false)
+    }
+
+    private func checkOnlineUpdate(silent: Bool) {
+        guard let url = URL(string: "\(hubURL)/api/update/check") else { return }
+        let req = URLRequest(url: url, timeoutInterval: 8.0)
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self = self,
+                  let raw = data,
+                  let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { return }
+            let hasUpd = obj["hasUpdate"] as? Bool ?? false
+            let latest = obj["latestVersion"] as? String
+            let current = obj["currentVersion"] as? String
+            DispatchQueue.main.async {
+                if let c = current { self.currentVersion = c }
+                self.availableVersion = hasUpd ? latest : nil
+                if !silent {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    if hasUpd, let lv = latest {
+                        let notes = obj["notes"] as? String ?? "包含最新猫猫功能与体验优化"
+                        alert.messageText = "✨ 发现新版本 v\(lv)"
+                        alert.informativeText = "当前版本：v\(self.currentVersion)\n更新说明：\(notes)\n\n点击「立即更新」将自动在线拉取新版并刷新湖畔副屏（你的所有猫猫配置完整保留）。"
+                        alert.addButton(withTitle: "立即更新")
+                        alert.addButton(withTitle: "稍后再说")
+                        if alert.runModal() == .alertFirstButtonReturn {
+                            self.triggerOnlineUpdate()
+                        }
+                    } else {
+                        alert.messageText = "🐾 已是最新版本（v\(self.currentVersion)）"
+                        alert.informativeText = "你的「\(self.studioName)」已经同步到线上最新代码啦！"
+                        alert.addButton(withTitle: "好耶")
+                        alert.runModal()
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    @objc private func triggerOnlineUpdate() {
+        guard let url = URL(string: "\(hubURL)/api/update/apply") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 30.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = "{}".data(using: .utf8)
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self = self else { return }
+            let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let ok = obj?["ok"] as? Bool ?? false
+            let newVer = obj?["newVersion"] as? String ?? ""
+            let errMsg = obj?["error"] as? String ?? "请检查网络连接后重试"
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                if ok {
+                    self.availableVersion = nil
+                    if !newVer.isEmpty { self.currentVersion = newVer }
+                    self.preloadIcons()
+                    self.renderFrame()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                        self.webView?.reloadFromOrigin()
+                    }
+                    let alert = NSAlert()
+                    alert.messageText = "✅ 已成功更新到 v\(self.currentVersion)！"
+                    alert.informativeText = "副屏与菜单栏小猫已自动刷新生效，你的所有猫猫与配置已完整保留。"
+                    alert.addButton(withTitle: "太棒了")
+                    alert.runModal()
+                } else {
+                    let alert = NSAlert()
+                    alert.messageText = "线上更新未完成"
+                    alert.informativeText = errMsg
+                    alert.addButton(withTitle: "知道了")
+                    alert.runModal()
+                }
+            }
+        }.resume()
+    }
+
+    @objc private func quitAll() {
+        if let proc = serverProcess, proc.isRunning {
+            proc.terminate()
+        } else if let url = URL(string: "\(hubURL)/api/shutdown") {
+            var req = URLRequest(url: url, timeoutInterval: 1.0)
+            req.httpMethod = "POST"
+            req.httpBody = "{}".data(using: .utf8)
+            let sem = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+            _ = sem.wait(timeout: .now() + 0.8)
+        }
+        NSApplication.shared.terminate(nil)
+    }
+}
+
+// Entry Point
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = CatLakeAppDelegate()
+app.delegate = delegate
+app.run()

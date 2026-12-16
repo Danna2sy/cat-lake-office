@@ -1,0 +1,72 @@
+name: Build macOS App & DMG
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read version from version.json
+        id: meta
+        run: |
+          VER=$(python3 -c 'import json; print(json.load(open("version.json"))["version"])')
+          NOTES=$(python3 -c 'import json; print(json.load(open("version.json")).get("notes", ""))')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "notes=$NOTES" >> "$GITHUB_OUTPUT"
+
+      - name: Build Universal .app & .dmg
+        run: |
+          chmod +x macos-app/build-app.sh
+          bash macos-app/build-app.sh
+
+      - name: Upload DMG build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CatLakeOffice-macOS-DMG
+          path: dist/CatLakeOffice-macOS.dmg
+
+      - name: Publish GitHub Release with DMG
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          NOTES="${{ steps.meta.outputs.notes }}"
+          BODY=$(cat <<EOF
+          ## 🐾 昭言的猫猫兵团 ${TAG}（macOS 原生桌面版 + 副屏动态壁纸壳）
+
+          ${NOTES}
+
+          ### ✨ 亮点特性
+          - **原生 macOS \`.app\`（无黑框终端）**：安装进「应用程序」后可从启动台 / Spotlight 双击启动，支持 **开机自动启动**
+          - **副屏动态壁纸层**：一键把 24h 雪山湖畔猫猫办公室贴在副屏壁纸层（自动识别多显示器，可随时在「壁纸层 / 独立悬浮窗口」间切换）
+          - **MacBook 顶部菜单栏动画小猫**：干活奔跑 🏃 / 等你决策坐起举爪 🙋 / 空闲团成一团睡觉 💤，点击下拉直接看待选缺口并一键复制
+          - **GitHub 一键线上热更新**：安装一次后，后续界面/豆包/Gemini 升级直接在菜单栏点「一键线上更新」3 秒同步，完整保留所有配置
+
+          ### 📥 安装方式（二选一）
+          1. **直接下载下方 \`CatLakeOffice-macOS.dmg\`**：双击打开后将 **\`昭言的猫猫兵团.app\`** 拖进 **\`Applications\`**（免费未签名版首次打开如遇苹果安全提示，去「系统设置 → 隐私与安全性」点一次「仍要打开」即可）
+          2. **终端一行安装（自动清除苹果首次拦截提示）**：
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/Danna2sy/cat-lake-office/main/install-mac.sh | bash
+          \`\`\`
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/CatLakeOffice-macOS.dmg --clobber
+            gh release edit "$TAG" --title "🐾 昭言的猫猫兵团 ${TAG}" --notes "$BODY"
+          else
+            gh release create "$TAG" dist/CatLakeOffice-macOS.dmg \
+              --title "🐾 昭言的猫猫兵团 ${TAG}" \
+              --notes "$BODY" \
+              --latest
+          fi
