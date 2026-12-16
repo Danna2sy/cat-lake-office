@@ -4,7 +4,15 @@
   const isDoubao = host.includes("doubao.com");
   if (!isGemini && !isDoubao) return;
 
-  const EXT_VERSION = "1.3.4";
+  const EXT_VERSION = "1.3.5";
+  if (window.__catLakeBridgeVersion === EXT_VERSION) return;
+  window.__catLakeBridgeVersion = EXT_VERSION;
+  if (window.__catLakeBridgeInterval) {
+    try { clearInterval(window.__catLakeBridgeInterval); } catch {}
+  }
+  const stalePill = document.getElementById("cat-lake-binder-host");
+  if (stalePill) stalePill.remove();
+
   const platform = isGemini ? "Gemini" : "豆包工作";
   const source = isGemini ? "chrome-gemini" : "chrome-doubao";
 
@@ -835,7 +843,7 @@
   sendReport("idle", { heartbeatOnly: true });
 
   let lastDispatchPingAt = 0;
-  setInterval(() => {
+  window.__catLakeBridgeInterval = setInterval(() => {
     const now = Date.now();
 
     // Keep MV3 Service Worker awake & poll dispatches every ~1.8s!

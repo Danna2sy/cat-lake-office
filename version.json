@@ -1,8 +1,8 @@
 {
-  "version": "1.3.4",
+  "version": "1.3.5",
   "appVersion": "1.3.4",
   "repo": "Danna2sy/cat-lake-office",
   "branch": "main",
   "dmgUrl": "https://github.com/Danna2sy/cat-lake-office/releases/latest/download/CatLakeOffice-macOS.dmg",
-  "notes": "彻底修复壁纸模式下编辑猫猫状态被桌面文件夹遮挡问题：升级双窗口无缝置顶切换（独立非固定浮动编辑窗 + 菜单栏一键置顶编辑 + 顶部返回壁纸层提示条）"
+  "notes": "修复 Chrome 扩展在未刷新旧标签页或标签页休眠时出现 Receiving end does not exist 报错：支持派活时自动热注入脚本自愈，无需手动刷新 Gemini/豆包网页"
 }

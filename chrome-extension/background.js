@@ -1,6 +1,41 @@
 const DEFAULT_HUB = "http://127.0.0.1:8765";
-const EXT_VERSION = "1.3.4";
+const EXT_VERSION = "1.3.5";
 const CHAT_ID_QUERY_KEYS = ["conversation_id", "chat_id", "thread_id", "bot_id", "conv_id", "id"];
+
+function isSupportedChatUrl(url) {
+  const h = getHostOf(url);
+  return h === "gemini.google.com" || h === "doubao.com" || h.endsWith(".doubao.com");
+}
+
+async function ensureContentScriptInjected(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content.js"],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function autoInjectAllOpenChatTabs() {
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const t of tabs) {
+      if (t.id != null && t.url && !t.discarded && isSupportedChatUrl(t.url)) {
+        ensureContentScriptInjected(t.id).catch(() => {});
+      }
+    }
+  } catch {}
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  autoInjectAllOpenChatTabs().catch(() => {});
+});
+chrome.runtime.onStartup.addListener(() => {
+  autoInjectAllOpenChatTabs().catch(() => {});
+});
 
 function normalizeChatKey(url) {
   const raw = String(url || "").trim();
@@ -123,8 +158,37 @@ function rememberCompleted(jobId) {
   }
 }
 
+async function waitForTabComplete(tabId, maxMs = 9000) {
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(onUpd);
+      resolve();
+    };
+    const onUpd = (id, info) => {
+      if (id === tabId && info.status === "complete") {
+        setTimeout(finish, 1200);
+      }
+    };
+    chrome.tabs.onUpdated.addListener(onUpd);
+    setTimeout(finish, maxMs);
+  });
+}
+
 async function deliverPromptToTab(tabId, prompt) {
   let lastResult = { ok: false, filled: false, sent: false, error: "页面脚本未响应（请刷新豆包/Gemini 页面）" };
+  let injectedOnce = false;
+
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab && tab.discarded) {
+      await chrome.tabs.reload(tabId);
+      await waitForTabComplete(tabId, 9000);
+    }
+  } catch {}
+
   for (let attempt = 0; attempt < 6; attempt++) {
     try {
       const res = await chrome.tabs.sendMessage(tabId, {
@@ -136,9 +200,19 @@ async function deliverPromptToTab(tabId, prompt) {
         if (res.ok || res.filled) return res;
       }
     } catch (err) {
-      lastResult = { ok: false, filled: false, sent: false, error: `无法连接到对话框页面（请刷新该网页）：${err?.message || err}` };
+      const msg = String(err?.message || err);
+      lastResult = { ok: false, filled: false, sent: false, error: `无法连接到对话框页面（请刷新该网页）：${msg}` };
+      // Self-heal orphaned/uninjected tabs automatically via chrome.scripting!
+      if (!injectedOnce) {
+        injectedOnce = true;
+        const okInject = await ensureContentScriptInjected(tabId);
+        if (okInject) {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+      }
     }
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, 650));
   }
   return lastResult;
 }
