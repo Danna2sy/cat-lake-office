@@ -352,7 +352,10 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         return screens.count > 1 ? screens[1] : screens[0]
     }
 
-    private var isOverlayElevated: Bool = false
+    private var editorWindow: CatOfficeWindow?
+    private var overlayAutoElevated: Bool = false
+    private var manualEditPinned: Bool = false
+    private var isCurrentlyElevated: Bool = false
 
     private func ensureWebView() -> WKWebView {
         if let existing = webView { return existing }
@@ -371,23 +374,106 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         return wv
     }
 
-    private func setWallpaperOverlayElevated(_ elevated: Bool) {
-        guard displayMode == "wallpaper", let win = officeWindow else { return }
-        if isOverlayElevated == elevated { return }
-        isOverlayElevated = elevated
-        if elevated {
-            // Elevate cleanly ABOVE all desktop folders/icons & windows while editing/viewing drawer!
-            win.level = .floating
-            win.ignoresMouseEvents = false
-            win.allowKeyFocus = true
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+    private func detachWebView(from win: NSWindow?) {
+        guard let win = win, let wv = webView, win.contentView === wv else { return }
+        wv.removeFromSuperview()
+        win.contentView = NSView(frame: NSRect(origin: .zero, size: win.frame.size))
+    }
+
+    private func ensureEditorWindow(for screen: NSScreen) -> CatOfficeWindow {
+        if let ew = editorWindow {
+            ew.setFrame(screen.frame, display: true)
+            return ew
+        }
+        // Dedicated NON-stationary floating window: guaranteed by macOS WindowServer to sit
+        // cleanly ABOVE Finder desktop icons/folders and normal windows, while staying below
+        // the macOS menu bar, <select> dropdowns, Chinese IME candidates, and NSOpenPanel!
+        let ew = CatOfficeWindow(
+            contentRect: screen.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        ew.setFrame(screen.frame, display: true)
+        ew.level = .floating
+        ew.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        ew.backgroundColor = NSColor(red: 0.08, green: 0.14, blue: 0.22, alpha: 1.0)
+        ew.isOpaque = true
+        ew.hasShadow = false
+        ew.isMovable = false
+        ew.hidesOnDeactivate = false
+        ew.ignoresMouseEvents = false
+        ew.allowKeyFocus = true
+        ew.isReleasedWhenClosed = false
+        editorWindow = ew
+        return ew
+    }
+
+    private func activateAndFrontEditorWindow(_ ew: CatOfficeWindow, webView wv: WKWebView) {
+        ew.level = .floating
+        ew.orderFrontRegardless()
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        ew.makeKeyAndOrderFront(nil)
+        ew.makeFirstResponder(wv)
+        // Follow-up pulse after any in-flight Finder desktop mouseUp finishes!
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak ew, weak wv] in
+            guard let self = self, self.isCurrentlyElevated, let ew = ew, let wv = wv else { return }
+            ew.level = .floating
+            ew.orderFrontRegardless()
+            ew.makeKey()
+            ew.makeFirstResponder(wv)
+        }
+    }
+
+    private func refreshWallpaperElevation(forceFocus: Bool = false) {
+        guard displayMode == "wallpaper" else {
+            if isCurrentlyElevated {
+                isCurrentlyElevated = false
+                overlayAutoElevated = false
+                manualEditPinned = false
+                detachWebView(from: editorWindow)
+                editorWindow?.orderOut(nil)
+            }
+            return
+        }
+        guard let wallWin = officeWindow else { return }
+        let wv = ensureWebView()
+        let sc = resolveTargetScreen()
+        let wantElevated = lakeVisible && (overlayAutoElevated || manualEditPinned)
+
+        if wantElevated {
+            let ew = ensureEditorWindow(for: sc)
+            if !isCurrentlyElevated || ew.contentView !== wv {
+                detachWebView(from: wallWin)
+                wallWin.orderOut(nil)
+                wv.frame = NSRect(origin: .zero, size: ew.frame.size)
+                ew.contentView = wv
+                isCurrentlyElevated = true
+                activateAndFrontEditorWindow(ew, webView: wv)
+                wv.evaluateJavaScript("if (typeof window.__setNativeElevated === 'function') window.__setNativeElevated(true);", completionHandler: nil)
+            } else if forceFocus {
+                activateAndFrontEditorWindow(ew, webView: wv)
+            }
         } else {
-            // Drop cleanly back down to desktop wallpaper layer once drawer/modal closes!
-            win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
-            win.ignoresMouseEvents = !wallpaperInteractive
-            win.allowKeyFocus = wallpaperInteractive
-            win.orderBack(nil)
+            if isCurrentlyElevated || wallWin.contentView !== wv {
+                detachWebView(from: editorWindow)
+                editorWindow?.orderOut(nil)
+                wallWin.setFrame(sc.frame, display: true)
+                wv.frame = NSRect(origin: .zero, size: wallWin.frame.size)
+                wallWin.contentView = wv
+                wallWin.ignoresMouseEvents = !wallpaperInteractive
+                wallWin.allowKeyFocus = wallpaperInteractive
+                isCurrentlyElevated = false
+                if lakeVisible {
+                    wallWin.orderBack(nil)
+                } else {
+                    wallWin.orderOut(nil)
+                }
+                wv.evaluateJavaScript("if (typeof window.__setNativeElevated === 'function') window.__setNativeElevated(false);", completionHandler: nil)
+            }
         }
     }
 
@@ -398,7 +484,14 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if type == "overlay" {
             let active = body["active"] as? Bool ?? false
             DispatchQueue.main.async {
-                self.setWallpaperOverlayElevated(active)
+                self.overlayAutoElevated = active
+                self.refreshWallpaperElevation(forceFocus: active)
+            }
+        } else if type == "exitEditMode" {
+            DispatchQueue.main.async {
+                self.manualEditPinned = false
+                self.overlayAutoElevated = false
+                self.refreshWallpaperElevation()
             }
         } else if type == "appRestarting" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
@@ -412,10 +505,14 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     private func buildAndShowOfficeWindow() {
         let wv = ensureWebView()
+        detachWebView(from: editorWindow)
+        editorWindow?.orderOut(nil)
+        editorWindow = nil
+        detachWebView(from: officeWindow)
         officeWindow?.orderOut(nil)
-        officeWindow?.contentView = nil
         officeWindow = nil
-        isOverlayElevated = false
+        isCurrentlyElevated = false
+        manualEditPinned = false
 
         let targetScreen = resolveTargetScreen()
         let isWallpaper = (displayMode == "wallpaper")
@@ -471,10 +568,16 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
         if lakeVisible {
             if isWallpaper {
-                win.orderBack(nil)
+                if overlayAutoElevated {
+                    refreshWallpaperElevation(forceFocus: true)
+                } else {
+                    win.orderBack(nil)
+                    wv.evaluateJavaScript("if (typeof window.__setNativeElevated === 'function') window.__setNativeElevated(false);", completionHandler: nil)
+                }
             } else {
                 win.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
+                wv.evaluateJavaScript("if (typeof window.__setNativeElevated === 'function') window.__setNativeElevated(false);", completionHandler: nil)
             }
         }
     }
@@ -489,12 +592,9 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if displayMode == "wallpaper" {
             let sc = resolveTargetScreen()
             win.setFrame(sc.frame, display: true)
-            if isOverlayElevated {
-                win.level = .floating
-                win.ignoresMouseEvents = false
-                win.allowKeyFocus = true
-                win.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+            editorWindow?.setFrame(sc.frame, display: true)
+            if overlayAutoElevated || manualEditPinned {
+                refreshWallpaperElevation(forceFocus: true)
             } else {
                 win.ignoresMouseEvents = !wallpaperInteractive
                 win.allowKeyFocus = wallpaperInteractive
@@ -516,9 +616,10 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     @objc private func handleScreenParametersChanged() {
-        if displayMode == "wallpaper", let win = officeWindow {
+        if displayMode == "wallpaper" {
             let sc = resolveTargetScreen()
-            win.setFrame(sc.frame, display: true)
+            officeWindow?.setFrame(sc.frame, display: true)
+            editorWindow?.setFrame(sc.frame, display: true)
         }
     }
 
@@ -827,6 +928,15 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
         // Display Mode: Wallpaper Layer <-> Floating Window
         let isWall = (displayMode == "wallpaper")
+        if isWall {
+            let pinTitle = isCurrentlyElevated
+                ? "📌 退出编辑置顶，返回桌面壁纸层"
+                : "✏️ 置顶编辑猫猫与状态（盖过桌面文件夹）"
+            let pinItem = NSMenuItem(title: pinTitle, action: #selector(toggleManualEditPin), keyEquivalent: "e")
+            pinItem.target = self
+            menu.addItem(pinItem)
+        }
+
         let switchModeItem = NSMenuItem(
             title: isWall ? "🪟 切换为：独立悬浮窗口（方便编辑设置）" : "🖼️ 切换为：副屏动态壁纸层（不挡任何窗口）",
             action: #selector(toggleDisplayMode),
@@ -920,11 +1030,28 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     // MARK: - Menu Actions
+    @objc private func toggleManualEditPin() {
+        lakeVisible = true
+        if isCurrentlyElevated {
+            manualEditPinned = false
+            overlayAutoElevated = false
+            webView?.evaluateJavaScript("if (typeof window.__closeAllOverlays === 'function') window.__closeAllOverlays();", completionHandler: nil)
+            refreshWallpaperElevation()
+        } else {
+            manualEditPinned = true
+            showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
+            refreshWallpaperElevation(forceFocus: true)
+        }
+    }
+
     @objc private func openCatDrawerFromMenu(_ sender: NSMenuItem) {
         lakeVisible = true
+        if displayMode == "wallpaper" {
+            overlayAutoElevated = true
+        }
         showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
         if displayMode == "wallpaper" {
-            setWallpaperOverlayElevated(true)
+            refreshWallpaperElevation(forceFocus: true)
         }
         if let catId = sender.representedObject as? String, !catId.isEmpty {
             let safeId = catId.replacingOccurrences(of: "'", with: "\\'")
@@ -946,7 +1073,7 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     @objc private func toggleWallpaperInteractive() {
         wallpaperInteractive = !wallpaperInteractive
-        if displayMode == "wallpaper", let win = officeWindow {
+        if displayMode == "wallpaper", let win = officeWindow, !isCurrentlyElevated {
             win.ignoresMouseEvents = !wallpaperInteractive
             win.allowKeyFocus = wallpaperInteractive
         }
@@ -957,6 +1084,10 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if lakeVisible {
             showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
         } else {
+            manualEditPinned = false
+            overlayAutoElevated = false
+            refreshWallpaperElevation()
+            editorWindow?.orderOut(nil)
             officeWindow?.orderOut(nil)
         }
     }

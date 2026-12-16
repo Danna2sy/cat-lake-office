@@ -350,7 +350,7 @@ def apply_app_bundle_self_update(hub: "OfficeHub", dmg_url: str, latest_ver: str
             "sleep 0.5\n"
             'TMP_NEW="${APP_DST}.new"\n'
             'rm -rf "$TMP_NEW"\n'
-            'cp -R "$SRC_APP" "$TMP_NEW"\n'
+            'ditto "$SRC_APP" "$TMP_NEW"\n'
             'xattr -dr com.apple.quarantine "$TMP_NEW" 2>/dev/null || true\n'
             'rm -rf "$APP_DST"\n'
             'mv "$TMP_NEW" "$APP_DST"\n'
@@ -471,19 +471,30 @@ def apply_online_update(hub: "OfficeHub") -> dict:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+CHAT_ID_QUERY_KEYS = ("conversation_id", "chat_id", "thread_id", "bot_id", "conv_id", "id")
+
+
 def normalize_chat_key(url: str) -> str:
     raw = str(url or "").strip()
     if not raw:
         return ""
     try:
+        from urllib.parse import parse_qs
         p = urlparse(raw)
         if not p.scheme or not p.netloc:
-            return raw.split("?")[0].split("#")[0].rstrip("/")
+            return raw.split("#")[0].rstrip("/")
         host = p.netloc.lower()
         path = (p.path or "").rstrip("/")
-        return f"{p.scheme.lower()}://{host}{path}"
+        qmap = parse_qs(p.query or "")
+        kept = []
+        for k in CHAT_ID_QUERY_KEYS:
+            vals = qmap.get(k)
+            if vals and vals[0]:
+                kept.append(f"{k}={vals[0]}")
+        qs = f"?{'&'.join(kept)}" if kept else ""
+        return f"{p.scheme.lower()}://{host}{path}{qs}"
     except Exception:
-        return raw.split("?")[0].split("#")[0].rstrip("/")
+        return raw.split("#")[0].rstrip("/")
 
 
 class OfficeHub:
@@ -496,6 +507,18 @@ class OfficeHub:
         self.sources: dict[str, dict] = {}
         self.activity: list[dict] = []
         self.dispatches: list[dict] = []
+        self.ext_last_seen_at: float = 0.0
+        self.ext_version: str = ""
+
+    def touch_extension(self, ext_version: str = "") -> None:
+        with self.lock:
+            self.ext_last_seen_at = now_ts()
+            if ext_version:
+                self.ext_version = str(ext_version).strip()[:24]
+
+    def is_extension_online(self) -> bool:
+        with self.lock:
+            return (now_ts() - self.ext_last_seen_at) < 25.0
 
     def _load_config(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -540,12 +563,14 @@ class OfficeHub:
                 for k, v in self.sources.items()
             }
             return {
-                "version": read_local_version().get("version", "1.2.0"),
+                "version": read_local_version().get("version", "1.3.4"),
                 "cats": self.state["cats"],
                 "updatedAt": self.state["updatedAt"],
                 "sources": active_sources,
                 "activity": self.activity[:25],
                 "config": self.config,
+                "extOnline": (now - self.ext_last_seen_at) < 25.0,
+                "extVersion": self.ext_version,
             }
 
     def subscribe(self) -> queue.Queue:
@@ -985,16 +1010,21 @@ class OfficeHub:
                     "jobId": job["id"],
                     "boundUrl": bound_url,
                     "boundTitle": cat.get("boundTitle", ""),
+                    "extOnline": self.is_extension_online(),
+                    "extVersion": self.ext_version,
                 }
             return {
                 "ok": True,
                 "dispatched": False,
                 "reason": "unbound",
+                "extOnline": self.is_extension_online(),
+                "extVersion": self.ext_version,
                 "message": "此猫尚未绑定具体的 Gemini/豆包对话框",
             }
 
-    def poll_dispatches(self) -> list[dict]:
+    def poll_dispatches(self, ext_version: str = "") -> list[dict]:
         with self.lock:
+            self.touch_extension(ext_version)
             now = now_ts()
             # Drop expired jobs older than 90 seconds
             self.dispatches = [j for j in self.dispatches if (now - float(j.get("createdAt") or 0)) < 90]
@@ -1003,7 +1033,23 @@ class OfficeHub:
     def ack_dispatch(self, payload: dict) -> dict:
         with self.lock:
             job_id = str(payload.get("id") or "").strip()
+            ext_ver = str(payload.get("extVersion") or "").strip()
+            self.touch_extension(ext_ver)
+            removed = next((j for j in self.dispatches if j.get("id") == job_id), None)
             self.dispatches = [j for j in self.dispatches if j.get("id") != job_id]
+            if "delivered" in payload or "filled" in payload or "error" in payload:
+                result_ev = {
+                    "id": job_id,
+                    "catId": str(payload.get("catId") or (removed.get("catId") if removed else "")),
+                    "catName": str(payload.get("catName") or (removed.get("catName") if removed else "")),
+                    "delivered": bool(payload.get("delivered")),
+                    "filled": bool(payload.get("filled")),
+                    "sent": bool(payload.get("sent")),
+                    "method": str(payload.get("method") or ""),
+                    "error": str(payload.get("error") or ""),
+                    "extVersion": ext_ver or self.ext_version,
+                }
+                self.broadcast("dispatch_result", result_ev)
             return {"ok": True, "id": job_id}
 
     def update_config(self, patch: dict) -> dict:
@@ -1207,7 +1253,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/dispatch/poll":
-            self._send_json({"ok": True, "jobs": HUB.poll_dispatches()})
+            from urllib.parse import parse_qs
+            q = parse_qs(parsed.query or "")
+            ext_ver = (q.get("extVersion") or [""])[0]
+            self._send_json({"ok": True, "jobs": HUB.poll_dispatches(ext_ver)})
             return
 
         if path == "/api/events":
@@ -1260,11 +1309,15 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json_body()
 
         if path in {"/api/report", "/api/event", "/api/cat"}:
+            if isinstance(body, dict) and (body.get("extVersion") or str(body.get("source") or "").startswith("chrome-")):
+                HUB.touch_extension(str(body.get("extVersion") or ""))
             res = HUB.report_event(body)
             self._send_json(res)
             return
 
         if path == "/api/bind":
+            if isinstance(body, dict) and body.get("extVersion"):
+                HUB.touch_extension(str(body.get("extVersion") or ""))
             res = HUB.bind_chat(body)
             self._send_json(res, status=200 if res.get("ok") else 400)
             return

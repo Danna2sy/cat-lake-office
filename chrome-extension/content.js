@@ -4,6 +4,7 @@
   const isDoubao = host.includes("doubao.com");
   if (!isGemini && !isDoubao) return;
 
+  const EXT_VERSION = "1.3.4";
   const platform = isGemini ? "Gemini" : "豆包工作";
   const source = isGemini ? "chrome-gemini" : "chrome-doubao";
 
@@ -23,7 +24,6 @@
   let currentBoundCatId = "auto";
   let hubCats = [];
   let pickerOpen = false;
-  let pillMinimized = false;
 
   function cleanTitle() {
     const raw = (document.title || "").trim();
@@ -39,6 +39,18 @@
     if (rect.width <= 0 || rect.height <= 0) return false;
     const style = window.getComputedStyle(el);
     return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) > 0.05;
+  }
+
+  function isButtonEnabled(el) {
+    if (!el || !isVisible(el)) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute("aria-disabled") === "true") return false;
+    if (el.getAttribute("data-disabled") === "true") return false;
+    const cls = typeof el.className === "string" ? el.className : "";
+    if (/\b(disabled|is-disabled)\b/i.test(cls)) return false;
+    const style = window.getComputedStyle(el);
+    if (style.pointerEvents === "none") return false;
+    return true;
   }
 
   function hasStopButton() {
@@ -125,104 +137,268 @@
   function findComposerElement() {
     const selectors = isGemini
       ? [
+          'rich-textarea div.ql-editor[contenteditable="true"]',
           'rich-textarea [contenteditable="true"]',
+          'input-area-v2 [contenteditable="true"]',
           'div.ql-editor[contenteditable="true"]',
           '[contenteditable="true"][role="textbox"]',
           "textarea",
         ]
       : [
+          'textarea[data-testid="chat_input_input"]',
+          '[data-testid="chat_input_input"][contenteditable="true"]',
           'textarea[data-testid*="chat_input"]',
+          '[data-testid*="chat_input"] [contenteditable="true"]',
+          '[contenteditable="true"][role="textbox"]',
           'textarea[placeholder*="问"]',
           'textarea[placeholder*="输入"]',
+          'textarea[placeholder*="豆包"]',
+          'textarea[placeholder*="任务"]',
+          'textarea[placeholder*="消息"]',
           "textarea",
-          '[contenteditable="true"][role="textbox"]',
           '[contenteditable="true"]',
         ];
+
     for (const sel of selectors) {
       const els = document.querySelectorAll(sel);
       for (const el of els) {
-        if (isVisible(el) && !el.closest("#cat-lake-binder-host")) {
-          return el;
-        }
+        if (!isVisible(el) || el.closest("#cat-lake-binder-host")) continue;
+        const rect = el.getBoundingClientRect();
+        // Skip tiny utility inputs or hidden helper textareas
+        if (rect.width < 120 || rect.height < 18) continue;
+        return el;
       }
     }
     return null;
+  }
+
+  function readComposerValue(ed) {
+    if (!ed) return "";
+    if (ed.tagName === "TEXTAREA" || ed.tagName === "INPUT") {
+      return String(ed.value || "").trim();
+    }
+    return String(ed.innerText || ed.textContent || "").trim();
   }
 
   function readInputBoxText() {
     const active = document.activeElement;
     if (active && !active.closest?.("#cat-lake-binder-host") && (active.tagName === "TEXTAREA" || active.isContentEditable)) {
-      const v = active.tagName === "TEXTAREA" ? active.value : active.innerText;
-      if (v && v.trim()) return v.trim();
+      const v = readComposerValue(active);
+      if (v) return v;
     }
     const ed = findComposerElement();
-    if (ed) {
-      const v = ed.tagName === "TEXTAREA" ? ed.value : ed.innerText;
-      if (v && v.trim()) return v.trim();
-    }
-    return "";
+    return ed ? readComposerValue(ed) : "";
   }
 
-  function findSendButton() {
-    const selectors = [
-      'button[data-testid*="send"]',
-      '[data-testid="chat_input_send_button"]',
-      'button[aria-label*="Send"]',
-      'button[aria-label*="发送"]',
-      'button[title*="发送"]',
-      'button.send-button',
-      'button[type="submit"]',
-    ];
+  function findSendButton(composerEl) {
+    const selectors = isGemini
+      ? [
+          "button.send-button",
+          'button[aria-label*="Send"]',
+          'button[aria-label*="发送"]',
+          'button[aria-label*="提交"]',
+          'button[mattooltip*="Send"]',
+          'button[mattooltip*="发送"]',
+          'button[mattooltip*="提交"]',
+          'button[data-testid*="send"]',
+        ]
+      : [
+          "#flow-end-msg-send",
+          '[data-testid="chat_input_send_button"]',
+          'button[data-testid*="send"]',
+          '[role="button"][data-testid*="send"]',
+          '[data-testid*="send_button"]',
+          'button[aria-label*="发送"]',
+          '[role="button"][aria-label*="发送"]',
+          'button[title*="发送"]',
+          'button[aria-label*="Send"]',
+          'button[type="submit"]',
+        ];
+
     for (const sel of selectors) {
       const els = document.querySelectorAll(sel);
       for (const el of els) {
-        if (isVisible(el) && !el.disabled && el.getAttribute("aria-disabled") !== "true" && !el.closest("#cat-lake-binder-host")) {
+        if (!el.closest("#cat-lake-binder-host") && isButtonEnabled(el)) {
           return el;
         }
       }
     }
+
+    // Gemini icon fallback: button wrapping mat-icon[fonticon="send"]
+    if (isGemini) {
+      const sendIcons = document.querySelectorAll('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"]');
+      for (const ic of sendIcons) {
+        const btn = ic.closest('button, [role="button"]');
+        if (btn && !btn.closest("#cat-lake-binder-host") && isButtonEnabled(btn)) {
+          return btn;
+        }
+      }
+    }
+
+    // Structural fallback: look for an enabled icon button in the composer's action bar on the right
+    if (composerEl) {
+      const edRect = composerEl.getBoundingClientRect();
+      let container = composerEl.parentElement;
+      for (let depth = 0; depth < 6 && container; depth++) {
+        const cRect = container.getBoundingClientRect();
+        if (cRect.width >= edRect.width && cRect.height <= 260) {
+          const btns = Array.from(container.querySelectorAll('button, [role="button"]')).filter((b) => {
+            if (b.closest("#cat-lake-binder-host") || !isButtonEnabled(b)) return false;
+            const r = b.getBoundingClientRect();
+            return r.right >= edRect.right - 90 && r.width >= 20 && r.width <= 72 && r.height >= 20 && r.height <= 72;
+          });
+          if (btns.length) {
+            const byLabel = btns.find((b) => /(send|submit|发送|提交)/i.test(`${b.getAttribute("aria-label") || ""} ${b.getAttribute("title") || ""} ${b.getAttribute("data-testid") || ""} ${b.id || ""}`));
+            if (byLabel) return byLabel;
+          }
+        }
+        container = container.parentElement;
+      }
+    }
+
     return null;
   }
 
-  function injectAndSendPrompt(promptText) {
-    const ed = findComposerElement();
-    if (!ed) return false;
+  function clickElementRealistically(el) {
+    try {
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType: "mouse" }));
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerType: "mouse" }));
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+    } catch {}
+    el.click();
+  }
+
+  function setComposerText(ed, promptText) {
+    ed.click();
     ed.focus();
 
     if (ed.tagName === "TEXTAREA" || ed.tagName === "INPUT") {
+      // Reset React's internal _valueTracker so React 16/17/18 controlled inputs ALWAYS trigger onChange!
+      try {
+        const tracker = ed._valueTracker;
+        if (tracker && typeof tracker.setValue === "function") {
+          tracker.setValue("__cat_lake_prev__");
+        }
+      } catch {}
+
       const proto = ed.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
       if (setter) setter.call(ed, promptText);
       else ed.value = promptText;
-      ed.dispatchEvent(new Event("input", { bubbles: true }));
-      ed.dispatchEvent(new Event("change", { bubbles: true }));
-    } else {
-      // ContentEditable (Gemini Quill / Doubao rich editor)
+
       try {
-        const range = document.createRange();
-        range.selectNodeContents(ed);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(range);
-        if (!document.execCommand("insertText", false, promptText)) {
-          ed.textContent = promptText;
-        }
+        ed.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: promptText }));
+      } catch {}
+      try {
+        ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: promptText }));
       } catch {
+        ed.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      ed.dispatchEvent(new Event("change", { bubbles: true }));
+      return readComposerValue(ed).length > 0;
+    }
+
+    // ContentEditable (Gemini Angular Quill / Doubao ProseMirror / Slate)
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(ed);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand("selectAll", false, null);
+      document.execCommand("insertText", false, promptText);
+    } catch {}
+
+    // Verify if execCommand worked; if not, try synthetic paste event (works on Slate/Lexical/ProseMirror!)
+    if (!readComposerValue(ed).includes(promptText.slice(0, Math.min(12, promptText.length)))) {
+      try {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", promptText);
+        const pasteEv = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        ed.dispatchEvent(pasteEv);
+      } catch {}
+    }
+
+    // Final DOM fallback for Gemini Quill / generic contenteditable
+    if (!readComposerValue(ed).includes(promptText.slice(0, Math.min(12, promptText.length)))) {
+      const esc = promptText
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+      if (ed.classList.contains("ql-editor")) {
+        ed.innerHTML = `<p>${esc.replace(/\n/g, "</p><p>")}</p>`;
+        ed.classList.remove("ql-blank");
+      } else {
         ed.textContent = promptText;
       }
+    }
+
+    try {
       ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: promptText }));
+    } catch {
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    return readComposerValue(ed).length > 0;
+  }
+
+  function showInPageToast(text, isWarn = false) {
+    ensureBinderUI();
+    if (!shadowRoot) return;
+    const toast = shadowRoot.getElementById("dispatch-toast");
+    if (!toast) return;
+    toast.textContent = text;
+    toast.classList.toggle("warn", Boolean(isWarn));
+    toast.classList.add("show");
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => toast.classList.remove("show"), 3600);
+  }
+
+  async function injectAndSendPromptAsync(promptText) {
+    // 1. Wait up to 4.5s for composer to mount & become visible
+    let ed = null;
+    for (let i = 0; i < 18; i++) {
+      ed = findComposerElement();
+      if (ed) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!ed) {
+      showInPageToast("⚠️ 未找到对话框输入框，请确认页面已登录", true);
+      return { ok: false, filled: false, sent: false, error: "未找到对话框输入框（请确认该对话页已登录加载完成）" };
+    }
+
+    // 2. Inject text into composer
+    const filled = setComposerText(ed, promptText);
+    if (!filled) {
+      showInPageToast("⚠️ 无法向输入框写入任务内容", true);
+      return { ok: false, filled: false, sent: false, error: "未能成功写入对话框输入框" };
     }
 
     lastPrompt = promptText.slice(0, 80);
-    typingUntil = Date.now() + 1600;
+    typingUntil = Date.now() + 2000;
 
-    setTimeout(() => {
-      const sendBtn = findSendButton();
-      if (sendBtn) {
-        sendBtn.click();
-      } else {
+    // 3. Poll up to 2.5s for Send button to become enabled after React/Angular state updates
+    let sendBtn = null;
+    for (let i = 0; i < 14; i++) {
+      await new Promise((r) => setTimeout(r, 180));
+      sendBtn = findSendButton(ed);
+      if (sendBtn) break;
+    }
+
+    let method = "";
+    if (sendBtn) {
+      clickElementRealistically(sendBtn);
+      method = "send-button";
+    } else {
+      // Fallback: dispatch realistic Enter key sequence on composer
+      ed.focus();
+      for (const evType of ["keydown", "keypress", "keyup"]) {
         ed.dispatchEvent(
-          new KeyboardEvent("keydown", {
+          new KeyboardEvent(evType, {
             key: "Enter",
             code: "Enter",
             keyCode: 13,
@@ -232,13 +408,37 @@
           })
         );
       }
-      setTimeout(() => {
+      method = "enter-key";
+    }
+
+    // 4. Verify within 700ms whether composer cleared or streaming started
+    await new Promise((r) => setTimeout(r, 550));
+    const remaining = readComposerValue(ed);
+    const sent = remaining.length === 0 || hasStopButton() || hasActiveThinkingOrLoading();
+
+    if (sent) {
+      lastTextLen = getConversationTextLength();
+      triggerWorking(lastPrompt);
+      showInPageToast("🚀 副屏任务已送达并发送！");
+      return { ok: true, filled: true, sent: true, method };
+    }
+
+    // One more click retry if button appeared slightly later
+    const retryBtn = findSendButton(ed);
+    if (retryBtn) {
+      clickElementRealistically(retryBtn);
+      await new Promise((r) => setTimeout(r, 450));
+      const rem2 = readComposerValue(ed);
+      if (rem2.length === 0 || hasStopButton()) {
         lastTextLen = getConversationTextLength();
         triggerWorking(lastPrompt);
-      }, 280);
-    }, 260);
+        showInPageToast("🚀 副屏任务已送达并发送！");
+        return { ok: true, filled: true, sent: true, method: "send-button-retry" };
+      }
+    }
 
-    return true;
+    showInPageToast("📝 任务已填入输入框，点一下发送即可开始");
+    return { ok: true, filled: true, sent: false, method };
   }
 
   function cleanAssistantText(raw) {
@@ -386,6 +586,23 @@
   }
 
   // =========================================================================
+  // Persistent Keepalive Port so MV3 Service Worker NEVER sleeps & misses dispatches!
+  // =========================================================================
+  let keepalivePort = null;
+  function connectKeepalivePort() {
+    if (keepalivePort) return;
+    try {
+      const p = chrome.runtime.connect({ name: "cat-lake-keepalive" });
+      keepalivePort = p;
+      p.onDisconnect.addListener(() => {
+        keepalivePort = null;
+      });
+    } catch {
+      keepalivePort = null;
+    }
+  }
+
+  // =========================================================================
   // Sleek Floating In-Page Cat Binder Pill (Shadow DOM, 1 Conversation = 1 Cat!)
   // =========================================================================
   let shadowRoot = null;
@@ -398,7 +615,7 @@
     shadowRoot = hostEl.attachShadow({ mode: "open" });
     shadowRoot.innerHTML = `
       <style>
-        .wrap { position: relative; display: flex; align-items: center; gap: 4px; }
+        .wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
         .pill {
           display: inline-flex; align-items: center; gap: 6px;
           padding: 5px 10px; border-radius: 999px;
@@ -413,8 +630,16 @@
         .pill.bound { border-color: rgba(52, 211, 153, 0.65); }
         .dot { width: 7px; height: 7px; border-radius: 50%; background: #f3c88b; flex-shrink: 0; }
         .pill.bound .dot { background: #34d399; box-shadow: 0 0 6px rgba(52, 211, 153, 0.8); }
+        .toast {
+          display: none; padding: 6px 11px; border-radius: 11px; font-size: 11.5px;
+          background: rgba(14, 34, 42, 0.94); color: #a7f3d0;
+          border: 1px solid rgba(52, 211, 153, 0.45);
+          box-shadow: 0 6px 18px rgba(0,0,0,0.32); white-space: nowrap;
+        }
+        .toast.warn { background: rgba(48, 28, 16, 0.95); color: #fde68a; border-color: rgba(251, 191, 36, 0.55); }
+        .toast.show { display: block; }
         .menu {
-          position: absolute; top: 34px; right: 0; width: 224px;
+          position: absolute; top: 34px; right: 0; width: 230px;
           background: rgba(16, 26, 44, 0.96); color: #eef5fc;
           border: 1px solid rgba(186, 212, 240, 0.25);
           border-radius: 14px; padding: 6px;
@@ -434,10 +659,11 @@
         .sub { font-size: 10.5px; color: #9cb2c9; }
       </style>
       <div class="wrap">
-        <button id="pill-btn" class="pill" title="将当前对话框一对一绑定给一只猫猫（副屏派活将直达此对话）">
+        <button id="pill-btn" class="pill" title="猫猫状态桥 v${EXT_VERSION} · 将当前对话框一对一绑定给一只猫猫（副屏派活将直达此对话）">
           <span class="dot"></span>
           <span id="pill-text">🐾 绑定猫猫</span>
         </button>
+        <div id="dispatch-toast" class="toast"></div>
         <div id="menu" class="menu"></div>
       </div>
     `;
@@ -479,7 +705,7 @@
     if (!pickerOpen) return;
 
     const rows = [
-      `<div class="menu-hdr">🔗 一个对话框绑定一只小猫（副屏派活直达此处）</div>`,
+      `<div class="menu-hdr">🔗 对话绑定小猫 · 状态桥 v${EXT_VERSION}</div>`,
       `<button class="opt ${currentBoundCatId === "auto" ? "active" : ""}" data-cat="auto"><span>✨ 自动按关键词分配</span><span class="sub">${currentBoundCatId === "auto" ? "当前" : ""}</span></button>`,
       ...hubCats.map((c) => {
         const isMe = c.id === currentBoundCatId;
@@ -504,21 +730,34 @@
               title: cleanTitle() || platform,
               platform,
             },
-            () => refreshChatBinding(false)
+            () => {
+              refreshChatBinding(false);
+              const target = hubCats.find((c) => c.id === chosen);
+              if (target) showInPageToast(`✅ 已绑定给「${target.name}」，副屏派活将直达此处！`);
+            }
           );
         } catch {}
       });
     });
   }
 
-  function refreshChatBinding(forceRender = false) {
+  function refreshChatBinding(forceRender = false, previousBoundCatId = "") {
     try {
-      chrome.runtime.sendMessage({ type: "GET_CHAT_BINDING", url: location.href }, (res) => {
-        if (chrome.runtime.lastError || !res) return;
-        hubCats = res.cats || [];
-        currentBoundCatId = res.catId || "auto";
-        if (forceRender || shadowRoot) renderBinderUI();
-      });
+      chrome.runtime.sendMessage(
+        {
+          type: "GET_CHAT_BINDING",
+          url: location.href,
+          previousBoundCatId,
+          title: cleanTitle() || platform,
+          platform,
+        },
+        (res) => {
+          if (chrome.runtime.lastError || !res) return;
+          hubCats = res.cats || [];
+          currentBoundCatId = res.catId || "auto";
+          if (forceRender || shadowRoot) renderBinderUI();
+        }
+      );
     } catch {}
   }
 
@@ -532,9 +771,10 @@
       return false;
     }
     if (msg.type === "CAT_DISPATCH_PROMPT" && msg.prompt) {
-      const ok = injectAndSendPrompt(msg.prompt);
-      sendResponse({ ok });
-      return false;
+      injectAndSendPromptAsync(msg.prompt)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, filled: false, sent: false, error: String(err?.message || err) }));
+      return true; // Keep message channel open for async response!
     }
     return false;
   });
@@ -584,26 +824,45 @@
     true
   );
 
-  // Init binder pill & periodic detector loop
+  // Init binder pill, persistent keepalive port, and periodic detector loop
+  connectKeepalivePort();
   setTimeout(() => {
     ensureBinderUI();
     refreshChatBinding(true);
-  }, 800);
+  }, 700);
 
   lastTextLen = getConversationTextLength();
   sendReport("idle", { heartbeatOnly: true });
 
+  let lastDispatchPingAt = 0;
   setInterval(() => {
-    // Detect SPA conversation switch (clicking another chat in Gemini/Doubao sidebar!)
+    const now = Date.now();
+
+    // Keep MV3 Service Worker awake & poll dispatches every ~1.8s!
+    if (!keepalivePort) connectKeepalivePort();
+    if (now - lastDispatchPingAt > 1800) {
+      lastDispatchPingAt = now;
+      try {
+        if (keepalivePort) {
+          keepalivePort.postMessage({ type: "PING" });
+        } else {
+          chrome.runtime.sendMessage({ type: "POLL_DISPATCHES", url: location.href, extVersion: EXT_VERSION });
+        }
+      } catch {
+        keepalivePort = null;
+      }
+    }
+
+    // Detect SPA conversation switch (clicking another chat OR new chat getting its real ID URL!)
     if (location.href !== lastObservedUrl) {
+      const prevCat = currentBoundCatId;
       lastObservedUrl = location.href;
       lastReportedReplySig = "";
       currentState = "idle";
       lastTextLen = getConversationTextLength();
-      refreshChatBinding(true);
+      refreshChatBinding(true, prevCat);
     }
 
-    const now = Date.now();
     const curLen = getConversationTextLength();
     const delta = curLen - lastTextLen;
     lastTextLen = curLen;

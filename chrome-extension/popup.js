@@ -89,6 +89,7 @@ async function init() {
     const res = await chrome.runtime.sendMessage({
       type: "HUB_BIND_CHAT",
       url,
+      tabId: tab?.id ?? null,
       catId: chosen,
       title: title || platform,
       platform,

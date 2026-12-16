@@ -254,6 +254,13 @@
       </div>
     </header>
 
+    <!-- NATIVE MACOS WALLPAPER EDIT-ELEVATED INDICATOR PILL -->
+    <div id="native-elevated-pill" class="hidden fixed top-16 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-medium shadow-xl pointer-events-auto"
+      style="z-index:135; background: rgba(24, 34, 52, 0.86); color: #fef3c7; border: 1px solid rgba(251, 191, 36, 0.55); backdrop-filter: blur(12px);">
+      <span>📌 编辑置顶中（已置于桌面文件夹最前方）</span>
+      <button id="btn-exit-edit-elevated" type="button" class="px-2.5 py-0.5 rounded-full bg-amber-300 text-amber-950 font-semibold hover:brightness-105 cursor-pointer transition">返回壁纸层</button>
+    </div>
+
     <!-- BOTTOM FLOATING DOCK (compact height, clear of all 5 cat rafts!) -->
     <nav class="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-2 pointer-events-auto" style="z-index:110;">
       <div class="glass-pill rounded-2xl p-1 flex items-center gap-1 text-xs font-medium">
@@ -670,7 +677,7 @@
           <div class="flex items-center justify-between gap-2">
             <div>
               <div class="font-semibold opacity-95">🚀 线上热更新 · 永久免重下包</div>
-              <div id="update-status-text" class="opacity-70 text-[11px]">当前版本 v1.3.3 · 保留你的全部猫猫与配置</div>
+              <div id="update-status-text" class="opacity-70 text-[11px]">当前版本 v1.3.4 · 保留你的全部猫猫与配置</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button id="btn-check-update" type="button" class="px-2.5 py-1 rounded-lg bg-current/10 hover:bg-current/20 cursor-pointer transition">🔄 检查</button>
@@ -1909,7 +1916,11 @@
           }).then(r => r.json());
           if (res && res.ok) {
             if (res.dispatched) {
-              showToast(`🚀 已把任务直接发进「${cat.name}」绑定的对话框开干！`);
+              if (res.extOnline) {
+                showToast(`⏳ 正在把任务送往「${cat.name}」的绑定对话框...`);
+              } else {
+                showToast(`⚠️ 任务已入队，但未检测到 Chrome 扩展 v1.3.4 在线！请到 chrome://extensions 点刷新 🔄 并刷新对话页`);
+              }
             } else {
               showToast(`⚡ 已记录任务（去豆包/Gemini 对应对话右上角绑定「${cat.name}」后即可直达干活）`);
             }
@@ -2000,10 +2011,12 @@
       renderTasks();
     });
 
-    // Auto-elevate macOS Wallpaper Window above desktop folders whenever ANY drawer/modal/editor is open!
+    // Auto-elevate macOS Wallpaper Window into a dedicated non-stationary floating editor window
+    // whenever ANY drawer/modal/editor is open, and return cleanly to wallpaper layer when closed!
     (function initNativeOverlayBridge() {
       const overlayIds = [
         "cat-drawer",
+        "drawer-edit-form",
         "modal-add-raft",
         "modal-bg-upload",
         "modal-connect",
@@ -2011,38 +2024,87 @@
         "panel-tasks",
         "studio-title-edit"
       ];
+      const pill = document.getElementById("native-elevated-pill");
+      const btnExit = document.getElementById("btn-exit-edit-elevated");
       let lastElevated = null;
-      function syncOverlay() {
+
+      window.__setNativeElevated = function(elevated) {
+        if (!pill) return;
+        pill.classList.toggle("hidden", !elevated);
+      };
+
+      window.__closeAllOverlays = function() {
+        document.getElementById("modal-add-raft")?.classList.add("hidden");
+        document.getElementById("modal-bg-upload")?.classList.add("hidden");
+        document.getElementById("modal-connect")?.classList.add("hidden");
+        document.getElementById("studio-title-edit")?.classList.add("hidden");
+        document.getElementById("studio-title-display")?.classList.remove("hidden");
+        if (!catDrawer.classList.contains("hidden")) closeCatDrawer();
+        if (currentTab !== "lake") setTab("lake");
+      };
+
+      function syncOverlay(forceSend = false) {
         const active = overlayIds.some(id => {
           const el = document.getElementById(id);
           return el && !el.classList.contains("hidden");
         });
-        if (active === lastElevated) return;
+        if (!forceSend && active === lastElevated) return;
         lastElevated = active;
         try {
           window.webkit?.messageHandlers?.catHost?.postMessage({ type: "overlay", active });
         } catch (e) {}
       }
-      const mo = new MutationObserver(syncOverlay);
+
+      btnExit?.addEventListener("click", () => {
+        window.__closeAllOverlays();
+        lastElevated = false;
+        try {
+          window.webkit?.messageHandlers?.catHost?.postMessage({ type: "exitEditMode" });
+        } catch (e) {}
+      });
+
+      const mo = new MutationObserver(() => syncOverlay(false));
       overlayIds.forEach(id => {
         const el = document.getElementById(id);
         if (el) mo.observe(el, { attributes: true, attributeFilter: ["class"] });
       });
-      document.addEventListener("keydown", (e) => {
-        if (e.key !== "Escape") return;
-        if (!document.getElementById("modal-add-raft")?.classList.contains("hidden")) {
-          document.getElementById("modal-add-raft").classList.add("hidden");
-        } else if (!document.getElementById("modal-bg-upload")?.classList.contains("hidden")) {
-          document.getElementById("modal-bg-upload").classList.add("hidden");
-        } else if (!document.getElementById("modal-connect")?.classList.contains("hidden")) {
-          document.getElementById("modal-connect").classList.add("hidden");
-        } else if (!catDrawer.classList.contains("hidden")) {
-          closeCatDrawer();
-        } else if (currentTab !== "lake") {
-          setTab("lake");
+
+      // Extra safeguard: focusing any input/select/textarea inside an overlay guarantees elevation + focus
+      document.addEventListener("focusin", (e) => {
+        const tag = e.target?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+          if (e.target.id !== "time-scrubber") {
+            syncOverlay(true);
+          }
         }
       });
-      syncOverlay();
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") return;
+        let closedSomething = false;
+        if (!document.getElementById("modal-add-raft")?.classList.contains("hidden")) {
+          document.getElementById("modal-add-raft").classList.add("hidden");
+          closedSomething = true;
+        } else if (!document.getElementById("modal-bg-upload")?.classList.contains("hidden")) {
+          document.getElementById("modal-bg-upload").classList.add("hidden");
+          closedSomething = true;
+        } else if (!document.getElementById("modal-connect")?.classList.contains("hidden")) {
+          document.getElementById("modal-connect").classList.add("hidden");
+          closedSomething = true;
+        } else if (!catDrawer.classList.contains("hidden")) {
+          closeCatDrawer();
+          closedSomething = true;
+        } else if (currentTab !== "lake") {
+          setTab("lake");
+          closedSomething = true;
+        }
+        if (!closedSomething) {
+          try {
+            window.webkit?.messageHandlers?.catHost?.postMessage({ type: "exitEditMode" });
+          } catch (e) {}
+        }
+      });
+      syncOverlay(false);
     })();
 
     // Add Raft Modal
@@ -2306,6 +2368,19 @@
             showToast("✨ 已热更新到最新版，正在自动刷新...");
           }
           setTimeout(() => location.reload(), 1800);
+        });
+        es.addEventListener("dispatch_result", (ev) => {
+          try {
+            const r = JSON.parse(ev.data || "{}");
+            const name = r.catName || "猫猫";
+            if (r.delivered && r.sent) {
+              showToast(`✅ 任务已送达并发送到「${name}」的对话框，开始干活！`);
+            } else if (r.filled) {
+              showToast(`📝 任务已填入「${name}」对话框输入框，点一下发送即可开始！`);
+            } else {
+              showToast(`⚠️ 派活未送达「${name}」：${r.error || "请刷新豆包/Gemini 页面并确认 Chrome 扩展已更新"}`);
+            }
+          } catch (e) {}
         });
         es.onerror = () => setLiveBadge(false);
       } catch (e) {
