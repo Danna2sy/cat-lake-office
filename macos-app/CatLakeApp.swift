@@ -19,7 +19,7 @@ final class CatOfficeWindow: NSWindow {
     override var canBecomeMain: Bool { allowKeyFocus }
 }
 
-final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, NSWindowDelegate {
     private let port: Int = 8765
     private var hubURL: String { "http://127.0.0.1:\(port)" }
     private let launchAgentLabel = "com.zhaoyan.catlakeoffice"
@@ -347,10 +347,13 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         return screens.count > 1 ? screens[1] : screens[0]
     }
 
+    private var isOverlayElevated: Bool = false
+
     private func ensureWebView() -> WKWebView {
         if let existing = webView { return existing }
         let cfg = WKWebViewConfiguration()
         cfg.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+        cfg.userContentController.add(self, name: "catHost")
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -363,11 +366,44 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         return wv
     }
 
+    private func setWallpaperOverlayElevated(_ elevated: Bool) {
+        guard displayMode == "wallpaper", let win = officeWindow else { return }
+        if isOverlayElevated == elevated { return }
+        isOverlayElevated = elevated
+        if elevated {
+            // Elevate cleanly ABOVE all desktop folders/icons & windows while editing/viewing drawer!
+            win.level = .floating
+            win.ignoresMouseEvents = false
+            win.allowKeyFocus = true
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            // Drop cleanly back down to desktop wallpaper layer once drawer/modal closes!
+            win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+            win.ignoresMouseEvents = !wallpaperInteractive
+            win.allowKeyFocus = wallpaperInteractive
+            win.orderBack(nil)
+        }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "catHost",
+              let body = message.body as? [String: Any],
+              let type = body["type"] as? String else { return }
+        if type == "overlay" {
+            let active = body["active"] as? Bool ?? false
+            DispatchQueue.main.async {
+                self.setWallpaperOverlayElevated(active)
+            }
+        }
+    }
+
     private func buildAndShowOfficeWindow() {
         let wv = ensureWebView()
         officeWindow?.orderOut(nil)
         officeWindow?.contentView = nil
         officeWindow = nil
+        isOverlayElevated = false
 
         let targetScreen = resolveTargetScreen()
         let isWallpaper = (displayMode == "wallpaper")
@@ -441,9 +477,17 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if displayMode == "wallpaper" {
             let sc = resolveTargetScreen()
             win.setFrame(sc.frame, display: true)
-            win.ignoresMouseEvents = !wallpaperInteractive
-            win.allowKeyFocus = wallpaperInteractive
-            win.orderBack(nil)
+            if isOverlayElevated {
+                win.level = .floating
+                win.ignoresMouseEvents = false
+                win.allowKeyFocus = true
+                win.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                win.ignoresMouseEvents = !wallpaperInteractive
+                win.allowKeyFocus = wallpaperInteractive
+                win.orderBack(nil)
+            }
         } else {
             win.makeKeyAndOrderFront(nil)
             if bringToFrontIfWindow {
@@ -866,12 +910,9 @@ final class CatLakeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     // MARK: - Menu Actions
     @objc private func openCatDrawerFromMenu(_ sender: NSMenuItem) {
         lakeVisible = true
-        if displayMode == "wallpaper" && !wallpaperInteractive {
-            // Pop into floating window temporarily if wallpaper is passive so user can read the drawer
-            displayMode = "window"
-            buildAndShowOfficeWindow()
-        } else {
-            showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
+        showOrRefreshOfficeWindow(bringToFrontIfWindow: true)
+        if displayMode == "wallpaper" {
+            setWallpaperOverlayElevated(true)
         }
         if let catId = sender.representedObject as? String, !catId.isEmpty {
             let safeId = catId.replacingOccurrences(of: "'", with: "\\'")

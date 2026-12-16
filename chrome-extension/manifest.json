@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "昭言的猫猫兵团 · Gemini & 豆包状态桥",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "自动监听 Gemini 网页版与豆包工作网页版的生成状态，实时同步到本机副屏的猫猫竹筏（仅与本机 127.0.0.1 通信）。",
   "permissions": ["storage", "tabs"],
   "host_permissions": [

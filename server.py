@@ -345,6 +345,21 @@ def apply_online_update(hub: "OfficeHub") -> dict:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def normalize_chat_key(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urlparse(raw)
+        if not p.scheme or not p.netloc:
+            return raw.split("?")[0].split("#")[0].rstrip("/")
+        host = p.netloc.lower()
+        path = (p.path or "").rstrip("/")
+        return f"{p.scheme.lower()}://{host}{path}"
+    except Exception:
+        return raw.split("?")[0].split("#")[0].rstrip("/")
+
+
 class OfficeHub:
     def __init__(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -354,6 +369,7 @@ class OfficeHub:
         self.state = self._load_state()
         self.sources: dict[str, dict] = {}
         self.activity: list[dict] = []
+        self.dispatches: list[dict] = []
 
     def _load_config(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -572,6 +588,13 @@ class OfficeHub:
                 self.broadcast("state", snap)
                 return {"ok": True, "heartbeat": True}
 
+            chat_key = normalize_chat_key(payload.get("chatKey") or url)
+            if (not cat_hint or cat_hint == "auto") and chat_key:
+                for c in self.state["cats"]:
+                    if c.get("boundKey") and c.get("boundKey") == chat_key:
+                        cat_hint = c["id"]
+                        break
+
             cat = self.route_cat(cat_hint, f"{title} {stage} {prompt} {msg}", platform)
             prev_status = cat.get("status")
 
@@ -714,6 +737,10 @@ class OfficeHub:
                 "lastChoices",
                 "lastUrl",
                 "nodes",
+                "boundKey",
+                "boundUrl",
+                "boundTitle",
+                "boundPlatform",
             )
             merged = []
             for c in cats_list:
@@ -733,6 +760,125 @@ class OfficeHub:
             snap = self.snapshot()
             self.broadcast("state", snap)
             return {"ok": True, "count": len(merged)}
+
+    def bind_chat(self, payload: dict) -> dict:
+        """Bind one specific Gemini/Doubao conversation URL 1-to-1 to one cat (or unbind)."""
+        with self.lock:
+            cat_id = str(payload.get("cat") or payload.get("catId") or "").strip()
+            url = str(payload.get("url") or "").strip()[:500]
+            chat_key = normalize_chat_key(payload.get("chatKey") or url)
+            title = str(payload.get("title") or "").strip()[:80]
+            platform = str(payload.get("platform") or "").strip()[:30]
+            unbind_only = bool(payload.get("unbind"))
+
+            if unbind_only and cat_id:
+                target = self.find_cat(cat_id)
+                if target:
+                    for k in ("boundKey", "boundUrl", "boundTitle", "boundPlatform"):
+                        target.pop(k, None)
+                    self.state["updatedAt"] = now_ts()
+                    self._persist_state()
+                    self.broadcast("state", self.snapshot())
+                    return {"ok": True, "unbound": True, "cat": target}
+                return {"ok": False, "error": "Cat not found"}
+
+            if not chat_key:
+                return {"ok": False, "error": "Missing conversation URL"}
+
+            # Ensure 1 conversation -> at most 1 cat
+            for c in self.state["cats"]:
+                if c.get("boundKey") == chat_key:
+                    for k in ("boundKey", "boundUrl", "boundTitle", "boundPlatform"):
+                        c.pop(k, None)
+
+            bound_cat = None
+            if cat_id and cat_id != "auto":
+                bound_cat = self.find_cat(cat_id)
+                if not bound_cat:
+                    return {"ok": False, "error": f"Unknown cat: {cat_id}"}
+                bound_cat["boundKey"] = chat_key
+                bound_cat["boundUrl"] = url or chat_key
+                bound_cat["boundTitle"] = title or (platform or "已绑定对话")
+                if platform:
+                    bound_cat["boundPlatform"] = platform
+                    bound_cat["platform"] = platform
+
+            self.state["updatedAt"] = now_ts()
+            self._persist_state()
+            snap = self.snapshot()
+            self.broadcast("state", snap)
+            return {"ok": True, "boundCat": bound_cat, "chatKey": chat_key}
+
+    def queue_dispatch(self, payload: dict) -> dict:
+        """Dispatch a real prompt from the lake UI directly into the cat's bound Gemini/Doubao conversation."""
+        with self.lock:
+            cat_id = str(payload.get("cat") or payload.get("catId") or "").strip()
+            prompt = str(payload.get("prompt") or payload.get("text") or "").strip()[:2000]
+            if not prompt:
+                return {"ok": False, "error": "任务内容不能为空"}
+            cat = self.find_cat(cat_id)
+            if not cat:
+                return {"ok": False, "error": "未找到对应猫猫"}
+
+            cat["status"] = "working"
+            cat["manualOverride"] = True
+            cat["msg"] = self.format_dynamic_message(cat, "working", prompt, cat.get("platform", ""))[:140]
+            cat["lastEventAt"] = now_ts()
+            cat["lastSource"] = "ui-dispatch"
+            tasks = cat.setdefault("tasks", [])
+            clean_task = prompt[:48]
+            if not tasks or tasks[0] != clean_task:
+                tasks.insert(0, clean_task)
+                del tasks[6:]
+
+            bound_url = str(cat.get("boundUrl") or "").strip()
+            bound_key = str(cat.get("boundKey") or "").strip()
+            job = None
+            if bound_url:
+                job = {
+                    "id": f"job-{int(now_ts() * 1000)}",
+                    "catId": cat["id"],
+                    "catName": cat["name"],
+                    "boundUrl": bound_url,
+                    "boundKey": bound_key or normalize_chat_key(bound_url),
+                    "platform": cat.get("boundPlatform") or cat.get("platform") or "",
+                    "prompt": prompt,
+                    "createdAt": now_ts(),
+                }
+                self.dispatches.append(job)
+                del self.dispatches[:-20]
+
+            self.state["updatedAt"] = now_ts()
+            self._persist_state()
+            self.broadcast("state", self.snapshot())
+            if job:
+                self.broadcast("dispatch", job)
+                return {
+                    "ok": True,
+                    "dispatched": True,
+                    "jobId": job["id"],
+                    "boundUrl": bound_url,
+                    "boundTitle": cat.get("boundTitle", ""),
+                }
+            return {
+                "ok": True,
+                "dispatched": False,
+                "reason": "unbound",
+                "message": "此猫尚未绑定具体的 Gemini/豆包对话框",
+            }
+
+    def poll_dispatches(self) -> list[dict]:
+        with self.lock:
+            now = now_ts()
+            # Drop expired jobs older than 90 seconds
+            self.dispatches = [j for j in self.dispatches if (now - float(j.get("createdAt") or 0)) < 90]
+            return list(self.dispatches)
+
+    def ack_dispatch(self, payload: dict) -> dict:
+        with self.lock:
+            job_id = str(payload.get("id") or "").strip()
+            self.dispatches = [j for j in self.dispatches if j.get("id") != job_id]
+            return {"ok": True, "id": job_id}
 
     def update_config(self, patch: dict) -> dict:
         with self.lock:
@@ -934,6 +1080,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(check_online_update())
             return
 
+        if path == "/api/dispatch/poll":
+            self._send_json({"ok": True, "jobs": HUB.poll_dispatches()})
+            return
+
         if path == "/api/events":
             self.send_response(HTTPStatus.OK)
             self._send_cors_headers()
@@ -985,6 +1135,21 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in {"/api/report", "/api/event", "/api/cat"}:
             res = HUB.report_event(body)
+            self._send_json(res)
+            return
+
+        if path == "/api/bind":
+            res = HUB.bind_chat(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/dispatch":
+            res = HUB.queue_dispatch(body)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/dispatch/ack":
+            res = HUB.ack_dispatch(body)
             self._send_json(res)
             return
 

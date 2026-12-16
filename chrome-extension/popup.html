@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>猫猫湖畔状态桥</title>
+  <title>昭言的猫猫兵团 · 对话绑定</title>
   <style>
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      width: 310px;
+      width: 326px;
       padding: 14px;
       font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
       background: #131f33;
@@ -27,8 +27,8 @@
     .dot.ok { background: #34d399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.7); }
     .dot.off { background: #f87171; }
     .muted { color: #9cb2c9; font-size: 11.5px; line-height: 1.45; }
-    label { display: block; font-size: 11.5px; color: #b8cde2; margin-bottom: 5px; }
-    select, input {
+    label { display: block; font-size: 11.5px; color: #b8cde2; margin-bottom: 5px; font-weight: 500; }
+    select {
       width: 100%;
       padding: 7px 9px;
       border-radius: 9px;
@@ -66,6 +66,13 @@
       background: rgba(125, 211, 252, 0.15);
       color: #bae6fd;
     }
+    .bound-list { margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
+    .bound-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      background: rgba(0, 0, 0, 0.22); border-radius: 8px; padding: 5px 8px; font-size: 11.5px;
+    }
+    .bound-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .status-ok { color: #6ee7b7; font-size: 11.5px; margin-top: 5px; }
   </style>
 </head>
 <body>
@@ -81,17 +88,24 @@
   </div>
 
   <div class="card">
-    <label for="cat-select">当前标签页交给哪只猫猫负责？</label>
+    <label for="cat-select">🔗 将「当前对话框」一对一绑定给哪只猫猫？</label>
+    <div id="chat-url-hint" class="muted" style="margin-bottom:6px; word-break: break-all;"></div>
     <select id="cat-select">
-      <option value="auto">✨ 自动按对话关键词分配（推荐）</option>
+      <option value="auto">✨ 不固定（按对话关键词自动分配）</option>
     </select>
+    <div id="bind-feedback" class="status-ok" style="display:none;"></div>
     <div class="muted" style="margin-top:6px;">
-      自动模式：聊 AI/代码→卷卷 · 笔记/总结→墨墨 · 表格/数据→砖砖 · 闲聊→奶盖 · 娱乐→摸鱼王
+      绑定后：切去其他对话框不会串猫；且在副屏给这只猫「派发任务」时，会自动把任务发进这个对话框直接开干！
     </div>
   </div>
 
+  <div class="card" id="bound-overview-card" style="display:none;">
+    <div class="muted" style="margin-bottom:4px; color:#d7e7f7; font-weight:500;">📌 已绑定对话框总览</div>
+    <div id="bound-list" class="bound-list"></div>
+  </div>
+
   <div class="card">
-    <div class="muted" style="margin-bottom:4px;">手动触发测试（立刻看副屏反应）</div>
+    <div class="muted" style="margin-bottom:4px;">手动触发测试（立刻看副屏与顶部小猫反应）</div>
     <div class="btn-row">
       <button data-st="working">⚡ 干活中</button>
       <button data-st="waiting">🙋 等确认</button>

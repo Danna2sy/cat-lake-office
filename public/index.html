@@ -438,10 +438,17 @@
         </div>
       </div>
 
-      <div>
-        <div class="text-xs opacity-70 mb-1.5">给它安排一件事</div>
+      <div class="rounded-2xl p-3 bg-black/10 border border-current/12 space-y-2">
+        <div class="flex items-center justify-between gap-2 text-xs">
+          <span class="font-medium opacity-90">🚀 给它安排一件事</span>
+          <div id="drawer-bound-actions" class="hidden flex items-center gap-2 text-[11px] shrink-0">
+            <a id="drawer-bound-open" href="#" target="_blank" rel="noopener" class="underline opacity-85 hover:opacity-100">↗ 打开对话</a>
+            <button id="btn-unbind-chat" type="button" class="text-rose-300 hover:underline cursor-pointer">解绑</button>
+          </div>
+        </div>
+        <div id="drawer-bound-info" class="text-[11px] leading-snug opacity-75"></div>
         <div class="flex gap-1.5">
-          <input id="drawer-task-input" type="text" placeholder="例如：整理今天的新论文摘要..." class="flex-1 rounded-xl px-2.5 py-2 text-xs bg-black/10 border border-current/15 outline-none placeholder:opacity-55" />
+          <input id="drawer-task-input" type="text" placeholder="输入指令，回车或点开工直达绑定的豆包/Gemini 对话..." class="flex-1 rounded-xl px-2.5 py-2 text-xs bg-black/15 border border-current/15 outline-none placeholder:opacity-55" />
           <button id="btn-drawer-send" class="px-3 py-2 rounded-xl text-xs font-semibold bg-amber-300/90 text-amber-950 cursor-pointer shrink-0">开工</button>
         </div>
       </div>
@@ -1402,6 +1409,21 @@
       } else {
         nodesBox.classList.add("hidden");
       }
+
+      const boundInfoEl = document.getElementById("drawer-bound-info");
+      const boundActsEl = document.getElementById("drawer-bound-actions");
+      const boundOpenEl = document.getElementById("drawer-bound-open");
+      if (boundInfoEl && boundActsEl && boundOpenEl) {
+        if (cat.boundUrl) {
+          const platTxt = cat.boundPlatform || cat.platform || "网页对话";
+          boundInfoEl.innerHTML = `<span class="text-emerald-300 font-medium">🔗 已绑定对话框：</span>${escapeHtml(cat.boundTitle || cat.boundUrl)} <span class="opacity-65">(${escapeHtml(platTxt)})</span>`;
+          boundOpenEl.href = cat.boundUrl;
+          boundActsEl.classList.remove("hidden");
+        } else {
+          boundInfoEl.textContent = `未绑定网页对话框 · 去豆包或 Gemini 打开对应对话，点页面右上角「🐾 绑定给猫猫」选中「${cat.name}」，派活就会直达那个对话自动开干！`;
+          boundActsEl.classList.add("hidden");
+        }
+      }
     }
 
     function openCatDrawer(id, rerender = true, openEditDirectly = false) {
@@ -1870,20 +1892,71 @@
       showToast(`🐾 ${cat.name} 已恢复随时间作息`);
     });
 
-    document.getElementById("btn-drawer-send").addEventListener("click", () => {
-      const input = document.getElementById("drawer-task-input");
-      const text = input.value.trim();
-      const cat = cats.find(c => c.id === selectedCatId);
-      if (!text || !cat) return;
+    async function dispatchTaskToCat(cat, text) {
+      if (!cat || !text) return;
       cat.status = "working";
       cat.manualOverride = true;
       cat.msg = `正在处理：${text}`;
       cat.tasks = [text, ...(cat.tasks || [])].slice(0, 6);
-      input.value = "";
-      saveCats();
-      openCatDrawer(cat.id, true, false);
       playChime(659.25);
+
+      if (liveHubConnected) {
+        try {
+          const res = await fetch("/api/dispatch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cat: cat.id, prompt: text })
+          }).then(r => r.json());
+          if (res && res.ok) {
+            if (res.dispatched) {
+              showToast(`🚀 已把任务直接发进「${cat.name}」绑定的对话框开干！`);
+            } else {
+              showToast(`⚡ 已记录任务（去豆包/Gemini 对应对话右上角绑定「${cat.name}」后即可直达干活）`);
+            }
+            return;
+          }
+        } catch (e) {}
+      }
+      saveCats();
       showToast(`⚡ 已派发给 ${cat.name}（${cat.role}）`);
+    }
+
+    async function handleDrawerTaskSend() {
+      const input = document.getElementById("drawer-task-input");
+      const text = input.value.trim();
+      const cat = cats.find(c => c.id === selectedCatId);
+      if (!text || !cat) return;
+      input.value = "";
+      await dispatchTaskToCat(cat, text);
+      openCatDrawer(cat.id, true, false);
+    }
+
+    document.getElementById("btn-drawer-send").addEventListener("click", handleDrawerTaskSend);
+    document.getElementById("drawer-task-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        handleDrawerTaskSend();
+      }
+    });
+
+    document.getElementById("btn-unbind-chat")?.addEventListener("click", async () => {
+      const cat = cats.find(c => c.id === selectedCatId);
+      if (!cat) return;
+      delete cat.boundKey;
+      delete cat.boundUrl;
+      delete cat.boundTitle;
+      delete cat.boundPlatform;
+      if (liveHubConnected) {
+        await fetch("/api/bind", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cat: cat.id, unbind: true })
+        }).catch(() => {});
+      } else {
+        saveCats();
+      }
+      openCatDrawer(cat.id, false, false);
+      showToast(`🔗 已解除「${cat.name}」的网页对话绑定`);
     });
 
     document.getElementById("btn-copy-bridge").addEventListener("click", () => {
@@ -1914,24 +1987,63 @@
       }
     });
 
-    document.getElementById("quick-task-form").addEventListener("submit", (e) => {
+    document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const catId = document.getElementById("quick-task-cat").value;
       const input = document.getElementById("quick-task-input");
       const text = input.value.trim();
       const cat = cats.find(c => c.id === catId);
       if (!text || !cat) return;
-      cat.status = "working";
-      cat.manualOverride = true;
-      cat.msg = `正在处理：${text}`;
-      cat.tasks = [text, ...(cat.tasks || [])].slice(0, 6);
       input.value = "";
-      saveCats();
+      await dispatchTaskToCat(cat, text);
       renderRafts();
       renderTasks();
-      playChime(659.25);
-      showToast(`⚡ 已安排 ${cat.name} 开工`);
     });
+
+    // Auto-elevate macOS Wallpaper Window above desktop folders whenever ANY drawer/modal/editor is open!
+    (function initNativeOverlayBridge() {
+      const overlayIds = [
+        "cat-drawer",
+        "modal-add-raft",
+        "modal-bg-upload",
+        "modal-connect",
+        "panel-schedule",
+        "panel-tasks",
+        "studio-title-edit"
+      ];
+      let lastElevated = null;
+      function syncOverlay() {
+        const active = overlayIds.some(id => {
+          const el = document.getElementById(id);
+          return el && !el.classList.contains("hidden");
+        });
+        if (active === lastElevated) return;
+        lastElevated = active;
+        try {
+          window.webkit?.messageHandlers?.catHost?.postMessage({ type: "overlay", active });
+        } catch (e) {}
+      }
+      const mo = new MutationObserver(syncOverlay);
+      overlayIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) mo.observe(el, { attributes: true, attributeFilter: ["class"] });
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") return;
+        if (!document.getElementById("modal-add-raft")?.classList.contains("hidden")) {
+          document.getElementById("modal-add-raft").classList.add("hidden");
+        } else if (!document.getElementById("modal-bg-upload")?.classList.contains("hidden")) {
+          document.getElementById("modal-bg-upload").classList.add("hidden");
+        } else if (!document.getElementById("modal-connect")?.classList.contains("hidden")) {
+          document.getElementById("modal-connect").classList.add("hidden");
+        } else if (!catDrawer.classList.contains("hidden")) {
+          closeCatDrawer();
+        } else if (currentTab !== "lake") {
+          setTab("lake");
+        }
+      });
+      syncOverlay();
+    })();
 
     // Add Raft Modal
     const modalAdd = document.getElementById("modal-add-raft");

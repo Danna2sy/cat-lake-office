@@ -17,6 +17,13 @@
   let lastHeartbeatAt = 0;
   let typingUntil = 0;
   let lastReportedReplySig = "";
+  let lastObservedUrl = location.href;
+
+  // Per-conversation binding state (1 conversation URL = 1 cat!)
+  let currentBoundCatId = "auto";
+  let hubCats = [];
+  let pickerOpen = false;
+  let pillMinimized = false;
 
   function cleanTitle() {
     const raw = (document.title || "").trim();
@@ -37,9 +44,9 @@
   function hasStopButton() {
     const candidates = document.querySelectorAll(
       [
-        'button',
+        "button",
         '[role="button"]',
-        'mat-icon',
+        "mat-icon",
         '[data-testid*="stop"]',
         '[data-testid*="break"]',
         '[data-testid*="abort"]',
@@ -93,7 +100,6 @@
       if (isVisible(el)) return true;
     }
 
-    // Check latest status chips / tool-call banners inside the conversation (Doubao deep thinking / multi-step projects)
     const root = document.querySelector("main") || document.body;
     if (!root) return false;
     const statusNodes = root.querySelectorAll('[class*="think"], [class*="status"], [class*="step"], [class*="tool"], [class*="search"]');
@@ -116,18 +122,123 @@
     return (root.innerText || "").length;
   }
 
+  function findComposerElement() {
+    const selectors = isGemini
+      ? [
+          'rich-textarea [contenteditable="true"]',
+          'div.ql-editor[contenteditable="true"]',
+          '[contenteditable="true"][role="textbox"]',
+          "textarea",
+        ]
+      : [
+          'textarea[data-testid*="chat_input"]',
+          'textarea[placeholder*="问"]',
+          'textarea[placeholder*="输入"]',
+          "textarea",
+          '[contenteditable="true"][role="textbox"]',
+          '[contenteditable="true"]',
+        ];
+    for (const sel of selectors) {
+      const els = document.querySelectorAll(sel);
+      for (const el of els) {
+        if (isVisible(el) && !el.closest("#cat-lake-binder-host")) {
+          return el;
+        }
+      }
+    }
+    return null;
+  }
+
   function readInputBoxText() {
     const active = document.activeElement;
-    if (active && (active.tagName === "TEXTAREA" || active.isContentEditable)) {
+    if (active && !active.closest?.("#cat-lake-binder-host") && (active.tagName === "TEXTAREA" || active.isContentEditable)) {
       const v = active.tagName === "TEXTAREA" ? active.value : active.innerText;
       if (v && v.trim()) return v.trim();
     }
-    const editors = document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], rich-textarea');
-    for (const ed of editors) {
+    const ed = findComposerElement();
+    if (ed) {
       const v = ed.tagName === "TEXTAREA" ? ed.value : ed.innerText;
       if (v && v.trim()) return v.trim();
     }
     return "";
+  }
+
+  function findSendButton() {
+    const selectors = [
+      'button[data-testid*="send"]',
+      '[data-testid="chat_input_send_button"]',
+      'button[aria-label*="Send"]',
+      'button[aria-label*="发送"]',
+      'button[title*="发送"]',
+      'button.send-button',
+      'button[type="submit"]',
+    ];
+    for (const sel of selectors) {
+      const els = document.querySelectorAll(sel);
+      for (const el of els) {
+        if (isVisible(el) && !el.disabled && el.getAttribute("aria-disabled") !== "true" && !el.closest("#cat-lake-binder-host")) {
+          return el;
+        }
+      }
+    }
+    return null;
+  }
+
+  function injectAndSendPrompt(promptText) {
+    const ed = findComposerElement();
+    if (!ed) return false;
+    ed.focus();
+
+    if (ed.tagName === "TEXTAREA" || ed.tagName === "INPUT") {
+      const proto = ed.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) setter.call(ed, promptText);
+      else ed.value = promptText;
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      ed.dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      // ContentEditable (Gemini Quill / Doubao rich editor)
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(ed);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        if (!document.execCommand("insertText", false, promptText)) {
+          ed.textContent = promptText;
+        }
+      } catch {
+        ed.textContent = promptText;
+      }
+      ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: promptText }));
+    }
+
+    lastPrompt = promptText.slice(0, 80);
+    typingUntil = Date.now() + 1600;
+
+    setTimeout(() => {
+      const sendBtn = findSendButton();
+      if (sendBtn) {
+        sendBtn.click();
+      } else {
+        ed.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            code: "Enter",
+            keyCode: 13,
+            which: 13,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      }
+      setTimeout(() => {
+        lastTextLen = getConversationTextLength();
+        triggerWorking(lastPrompt);
+      }, 280);
+    }, 260);
+
+    return true;
   }
 
   function cleanAssistantText(raw) {
@@ -166,12 +277,11 @@
     for (const sel of selectorSets) {
       const els = Array.from(document.querySelectorAll(sel)).filter((el) => {
         if (!isVisible(el)) return false;
-        if (el.closest("nav, aside, header, footer, textarea, [contenteditable='true']")) return false;
+        if (el.closest("nav, aside, header, footer, textarea, [contenteditable='true'], #cat-lake-binder-host")) return false;
         const t = (el.innerText || "").trim();
         return t.length >= 12;
       });
       if (els.length > 0) {
-        // Deduplicate nested matches by keeping deepest/distinct texts
         const texts = [];
         for (const el of els) {
           const t = cleanAssistantText(el.innerText || "");
@@ -243,6 +353,7 @@
       chrome.runtime.sendMessage({
         type: "CAT_REPORT",
         payload: {
+          cat: currentBoundCatId || "auto",
           status,
           platform,
           source,
@@ -274,16 +385,164 @@
     }
   }
 
-  // Track user typing so input box length changes don't look like AI streaming
-  document.addEventListener(
-    "input",
-    () => {
-      typingUntil = Date.now() + 2500;
-    },
-    true
-  );
+  // =========================================================================
+  // Sleek Floating In-Page Cat Binder Pill (Shadow DOM, 1 Conversation = 1 Cat!)
+  // =========================================================================
+  let shadowRoot = null;
 
-  // Instant trigger when user presses Enter to send a message
+  function ensureBinderUI() {
+    if (document.getElementById("cat-lake-binder-host")) return;
+    const hostEl = document.createElement("div");
+    hostEl.id = "cat-lake-binder-host";
+    hostEl.style.cssText = "position:fixed; right:18px; top:14px; z-index:2147483640; font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;";
+    shadowRoot = hostEl.attachShadow({ mode: "open" });
+    shadowRoot.innerHTML = `
+      <style>
+        .wrap { position: relative; display: flex; align-items: center; gap: 4px; }
+        .pill {
+          display: inline-flex; align-items: center; gap: 6px;
+          padding: 5px 10px; border-radius: 999px;
+          background: rgba(18, 30, 48, 0.86); color: #f3f7fb;
+          border: 1px solid rgba(243, 200, 139, 0.45);
+          box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+          backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+          font-size: 12px; font-weight: 500; cursor: pointer; user-select: none;
+          transition: transform 0.15s ease, background 0.15s ease;
+        }
+        .pill:hover { transform: translateY(-1px); background: rgba(24, 40, 64, 0.94); }
+        .pill.bound { border-color: rgba(52, 211, 153, 0.65); }
+        .dot { width: 7px; height: 7px; border-radius: 50%; background: #f3c88b; flex-shrink: 0; }
+        .pill.bound .dot { background: #34d399; box-shadow: 0 0 6px rgba(52, 211, 153, 0.8); }
+        .menu {
+          position: absolute; top: 34px; right: 0; width: 224px;
+          background: rgba(16, 26, 44, 0.96); color: #eef5fc;
+          border: 1px solid rgba(186, 212, 240, 0.25);
+          border-radius: 14px; padding: 6px;
+          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+          backdrop-filter: blur(14px);
+          display: none; flex-direction: column; gap: 3px;
+        }
+        .menu.open { display: flex; }
+        .menu-hdr { font-size: 11px; color: #9cb2c9; padding: 4px 8px 6px; border-bottom: 1px solid rgba(255,255,255,0.08); margin-bottom: 2px; }
+        .opt {
+          display: flex; align-items: center; justify-content: space-between; gap: 6px;
+          width: 100%; border: none; background: transparent; color: #eef5fc;
+          padding: 6px 8px; border-radius: 9px; font-size: 12px; cursor: pointer; text-align: left;
+        }
+        .opt:hover { background: rgba(255, 255, 255, 0.11); }
+        .opt.active { background: rgba(243, 200, 139, 0.22); color: #fde6b8; font-weight: 600; }
+        .sub { font-size: 10.5px; color: #9cb2c9; }
+      </style>
+      <div class="wrap">
+        <button id="pill-btn" class="pill" title="将当前对话框一对一绑定给一只猫猫（副屏派活将直达此对话）">
+          <span class="dot"></span>
+          <span id="pill-text">🐾 绑定猫猫</span>
+        </button>
+        <div id="menu" class="menu"></div>
+      </div>
+    `;
+    document.documentElement.appendChild(hostEl);
+
+    const pillBtn = shadowRoot.getElementById("pill-btn");
+    pillBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      pickerOpen = !pickerOpen;
+      if (pickerOpen) refreshChatBinding(true);
+      renderBinderUI();
+    });
+
+    document.addEventListener("click", () => {
+      if (pickerOpen) {
+        pickerOpen = false;
+        renderBinderUI();
+      }
+    });
+  }
+
+  function renderBinderUI() {
+    ensureBinderUI();
+    if (!shadowRoot) return;
+    const pillBtn = shadowRoot.getElementById("pill-btn");
+    const pillText = shadowRoot.getElementById("pill-text");
+    const menuEl = shadowRoot.getElementById("menu");
+
+    const boundCat = hubCats.find((c) => c.id === currentBoundCatId);
+    if (boundCat) {
+      pillBtn.classList.add("bound");
+      pillText.textContent = `🐱 本对话：${boundCat.name} ▾`;
+    } else {
+      pillBtn.classList.remove("bound");
+      pillText.textContent = "🐾 绑定给猫猫 ▾";
+    }
+
+    menuEl.classList.toggle("open", pickerOpen);
+    if (!pickerOpen) return;
+
+    const rows = [
+      `<div class="menu-hdr">🔗 一个对话框绑定一只小猫（副屏派活直达此处）</div>`,
+      `<button class="opt ${currentBoundCatId === "auto" ? "active" : ""}" data-cat="auto"><span>✨ 自动按关键词分配</span><span class="sub">${currentBoundCatId === "auto" ? "当前" : ""}</span></button>`,
+      ...hubCats.map((c) => {
+        const isMe = c.id === currentBoundCatId;
+        const otherBound = c.boundUrl && !isMe ? "改绑此处" : c.role || "";
+        return `<button class="opt ${isMe ? "active" : ""}" data-cat="${c.id}"><span>🐱 ${c.name}</span><span class="sub">${isMe ? "✓ 已绑定" : otherBound}</span></button>`;
+      }),
+    ];
+    menuEl.innerHTML = rows.join("");
+    menuEl.querySelectorAll(".opt").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const chosen = btn.dataset.cat;
+        pickerOpen = false;
+        currentBoundCatId = chosen;
+        renderBinderUI();
+        try {
+          chrome.runtime.sendMessage(
+            {
+              type: "HUB_BIND_CHAT",
+              url: location.href,
+              catId: chosen,
+              title: cleanTitle() || platform,
+              platform,
+            },
+            () => refreshChatBinding(false)
+          );
+        } catch {}
+      });
+    });
+  }
+
+  function refreshChatBinding(forceRender = false) {
+    try {
+      chrome.runtime.sendMessage({ type: "GET_CHAT_BINDING", url: location.href }, (res) => {
+        if (chrome.runtime.lastError || !res) return;
+        hubCats = res.cats || [];
+        currentBoundCatId = res.catId || "auto";
+        if (forceRender || shadowRoot) renderBinderUI();
+      });
+    } catch {}
+  }
+
+  // Listen for binding updates or real dispatched tasks from Lake UI!
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || !msg.type) return false;
+    if (msg.type === "BINDING_UPDATED") {
+      currentBoundCatId = msg.catId || "auto";
+      refreshChatBinding(true);
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg.type === "CAT_DISPATCH_PROMPT" && msg.prompt) {
+      const ok = injectAndSendPrompt(msg.prompt);
+      sendResponse({ ok });
+      return false;
+    }
+    return false;
+  });
+
+  // Track user typing so input box length changes don't look like AI streaming
+  document.addEventListener("input", () => { typingUntil = Date.now() + 2500; }, true);
+
+  // Instant trigger when user presses Enter
   document.addEventListener(
     "keydown",
     (e) => {
@@ -306,6 +565,7 @@
   document.addEventListener(
     "click",
     (e) => {
+      if (e.target?.closest?.("#cat-lake-binder-host")) return;
       const btn = e.target?.closest?.('button, [role="button"]');
       if (!btn) return;
       const label = `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""} ${btn.textContent || ""}`;
@@ -324,11 +584,25 @@
     true
   );
 
-  // Periodic detector loop (every 1.2s)
+  // Init binder pill & periodic detector loop
+  setTimeout(() => {
+    ensureBinderUI();
+    refreshChatBinding(true);
+  }, 800);
+
   lastTextLen = getConversationTextLength();
   sendReport("idle", { heartbeatOnly: true });
 
   setInterval(() => {
+    // Detect SPA conversation switch (clicking another chat in Gemini/Doubao sidebar!)
+    if (location.href !== lastObservedUrl) {
+      lastObservedUrl = location.href;
+      lastReportedReplySig = "";
+      currentState = "idle";
+      lastTextLen = getConversationTextLength();
+      refreshChatBinding(true);
+    }
+
     const now = Date.now();
     const curLen = getConversationTextLength();
     const delta = curLen - lastTextLen;
@@ -346,14 +620,11 @@
     if (isGenerating) {
       triggerWorking(lastPrompt);
     } else if (currentState === "working") {
-      // Wait patiently: if output hasn't started yet (model thinking/searching), wait up to ~30s before relaxing to idle (NEVER fake done!)
-      // If output already started, wait 5 quiet ticks (~6s) to avoid false done during multi-step pauses!
       const requiredQuietTicks = hasSeenOutputGrowth ? 5 : 25;
       stableTicks += 1;
       if (stableTicks >= requiredQuietTicks) {
         workingSince = 0;
         if (!hasSeenOutputGrowth) {
-          // Never falsely report `done` when no reply actually appeared
           currentState = "idle";
           sendReport("idle", { heartbeatOnly: true });
           return;
@@ -367,14 +638,14 @@
           detail: rich.detail,
           prev_result: rich.prev_result,
           choices: rich.choices,
-          msg: rich.needsDecision && rich.choices.length
-            ? `喵~ 跑完一轮啦，有 ${rich.choices.length} 项等你挑（点我看详情）🐾`
-            : "",
+          msg:
+            rich.needsDecision && rich.choices.length
+              ? `喵~ 跑完一轮啦，有 ${rich.choices.length} 项等你挑（点我看详情）🐾`
+              : "",
         });
       }
     } else if (now - lastHeartbeatAt > 25000) {
       lastHeartbeatAt = now;
-      // Also passively sync if a new completed reply appeared while tab was backgrounded
       const rich = buildRichSnapshot();
       if (rich.detail && rich.sig !== lastReportedReplySig && currentState !== "idle") {
         lastReportedReplySig = rich.sig;
