@@ -1,6 +1,25 @@
 const DEFAULT_HUB = "http://127.0.0.1:8765";
-const EXT_VERSION = "1.3.5";
+const EXT_VERSION = "1.3.7";
 const CHAT_ID_QUERY_KEYS = ["conversation_id", "chat_id", "thread_id", "bot_id", "conv_id", "id"];
+
+function isNewEmptyChatUrl(url) {
+  try {
+    const u = new URL(String(url || ""));
+    const host = u.host.toLowerCase();
+    const path = (u.pathname || "").replace(/\/+$/, "");
+    const hasIdParam = CHAT_ID_QUERY_KEYS.some((k) => Boolean(u.searchParams.get(k)));
+    if (hasIdParam) return false;
+    if (host === "gemini.google.com") {
+      return path === "" || path === "/app" || /^\/u\/\d+\/app$/i.test(path);
+    }
+    if (host === "doubao.com" || host.endsWith(".doubao.com")) {
+      return path === "" || path === "/chat" || path === "/work" || path === "/code/chat";
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function isSupportedChatUrl(url) {
   const h = getHostOf(url);
@@ -80,9 +99,9 @@ async function getAllTabBindings() {
 
 async function getBindingForUrl(url) {
   const key = normalizeChatKey(url);
-  if (!key) return "auto";
+  if (!key) return "unbound";
   const map = await getAllBindings();
-  return map[key] || "auto";
+  return map[key] || "unbound";
 }
 
 async function setBindingForUrl(url, catId, title, platform, tabId = null) {
@@ -92,7 +111,8 @@ async function setBindingForUrl(url, catId, title, platform, tabId = null) {
   const tabMap = await getAllTabBindings();
 
   // Remove any previous chat URL bound to the same catId (1 cat <-> 1 conversation)
-  if (catId && catId !== "auto") {
+  const isUnbind = !catId || catId === "auto" || catId === "unbound";
+  if (!isUnbind) {
     for (const [k, v] of Object.entries(map)) {
       if (v === catId && k !== key) delete map[k];
     }
@@ -108,14 +128,14 @@ async function setBindingForUrl(url, catId, title, platform, tabId = null) {
 
   await chrome.storage.local.set({ chat_bindings: map, tab_bindings: tabMap });
   const res = await postToHub("/api/bind", {
-    cat: catId || "auto",
+    cat: isUnbind ? "auto" : catId,
     url,
     chatKey: key,
     title: title || "",
     platform: platform || "",
     extVersion: EXT_VERSION,
   });
-  return { ok: true, chatKey: key, catId: catId || "auto", hub: res };
+  return { ok: true, chatKey: key, catId: isUnbind ? "unbound" : catId, hub: res };
 }
 
 async function postToHub(path, payload) {
@@ -226,12 +246,15 @@ async function findBoundTabForJob(job) {
   let matched = tabs.find((t) => t.url && normalizeChatKey(t.url) === targetKey);
   if (matched) return matched;
 
-  // 2. Same bound tabId fallback (handles SPA URL change e.g. /chat/ -> /chat/123456 after first message!)
-  const tabMap = await getAllTabBindings();
-  const saved = job.catId ? tabMap[job.catId] : null;
-  if (saved && saved.tabId != null) {
-    const byId = tabs.find((t) => t.id === saved.tabId && t.url && getHostOf(t.url) === targetHost);
-    if (byId) return byId;
+  // 2. Same bound tabId fallback ONLY when the bound URL was a brand-new empty /app or /chat URL
+  // Never deliver a concrete conversation's task to a tab that navigated to a DIFFERENT conversation!
+  if (isNewEmptyChatUrl(job.boundUrl)) {
+    const tabMap = await getAllTabBindings();
+    const saved = job.catId ? tabMap[job.catId] : null;
+    if (saved && saved.tabId != null) {
+      const byId = tabs.find((t) => t.id === saved.tabId && t.url && getHostOf(t.url) === targetHost);
+      if (byId) return byId;
+    }
   }
 
   // 3. Same host + path prefix match (if query params shifted slightly)
@@ -427,13 +450,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const pageUrl = msg.payload?.url || sender.tab?.url || "";
       const chatKey = normalizeChatKey(pageUrl);
       let catHint = msg.payload?.cat;
-      if (!catHint || catHint === "auto") {
+      if (!catHint || catHint === "auto" || catHint === "unbound") {
         catHint = await getBindingForUrl(pageUrl);
+      }
+      // Unbound conversations stay completely silent except for heartbeat pings
+      if (!msg.payload?.heartbeatOnly && (!catHint || catHint === "unbound")) {
+        pollDispatchesOnce().catch(() => {});
+        ensureSseLoop().catch(() => {});
+        sendResponse({ ok: true, ignored: true, reason: "unbound_chat" });
+        return;
       }
       const res = await postToHub("/api/report", {
         ...msg.payload,
         chatKey,
-        cat: catHint || "auto",
+        cat: catHint || "unbound",
         extVersion: EXT_VERSION,
       });
       pollDispatchesOnce().catch(() => {});
@@ -459,21 +489,49 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const cats = stateRes.ok && stateRes.data ? stateRes.data.cats || [] : [];
       if (chatKey && cats.length) {
         const serverBound = cats.find((c) => c.boundKey === chatKey);
-        if (serverBound) resolved = serverBound.id;
+        if (serverBound) {
+          resolved = serverBound.id;
+        } else if (resolved && resolved !== "unbound" && resolved !== "auto") {
+          // If server says this cat is now bound to a DIFFERENT conversation, clear stale local cache!
+          const localMatch = cats.find((c) => c.id === resolved);
+          if (localMatch && localMatch.boundKey && localMatch.boundKey !== chatKey) {
+            resolved = "unbound";
+          }
+        }
       }
-      // If user bound this tab when it was a brand-new /chat/ or /app URL, and it just redirected
-      // to a concrete conversation URL (e.g. /chat/98765), keep the binding synced automatically!
-      if (resolved === "auto" && tabId != null && msg.previousBoundCatId && msg.previousBoundCatId !== "auto") {
+      // ONLY migrate binding if the previous URL was literally a brand-new empty /app or /chat URL
+      // AND the new URL just received a real conversation ID!
+      // NEVER hijack a cat that was already bound to another concrete conversation!
+      if (
+        (!resolved || resolved === "unbound" || resolved === "auto") &&
+        tabId != null &&
+        msg.previousBoundCatId &&
+        msg.previousBoundCatId !== "auto" &&
+        msg.previousBoundCatId !== "unbound" &&
+        !isNewEmptyChatUrl(pageUrl)
+      ) {
         const prevCat = cats.find((c) => c.id === msg.previousBoundCatId);
-        if (prevCat && getHostOf(prevCat.boundUrl) === getHostOf(pageUrl)) {
-          await setBindingForUrl(pageUrl, prevCat.id, msg.title || prevCat.boundTitle || "", msg.platform || prevCat.boundPlatform || "", tabId);
+        const prevUrl = msg.previousUrl || prevCat?.boundUrl || "";
+        if (
+          prevCat &&
+          getHostOf(prevCat.boundUrl) === getHostOf(pageUrl) &&
+          isNewEmptyChatUrl(prevCat.boundUrl) &&
+          isNewEmptyChatUrl(prevUrl)
+        ) {
+          await setBindingForUrl(
+            pageUrl,
+            prevCat.id,
+            msg.title || prevCat.boundTitle || "",
+            msg.platform || prevCat.boundPlatform || "",
+            tabId
+          );
           resolved = prevCat.id;
         }
       }
       sendResponse({
         ok: Boolean(stateRes.ok),
         chatKey,
-        catId: resolved || "auto",
+        catId: resolved || "unbound",
         cats,
         extVersion: EXT_VERSION,
         studioName: stateRes.data?.config?.studio_name || "昭言的猫猫兵团",

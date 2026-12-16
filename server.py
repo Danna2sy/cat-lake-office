@@ -740,13 +740,32 @@ class OfficeHub:
                 return {"ok": True, "heartbeat": True}
 
             chat_key = normalize_chat_key(payload.get("chatKey") or url)
+            is_chrome_chat = source in {"chrome-gemini", "chrome-doubao"}
+            if cat_hint in {"unbound", "none"}:
+                return {"ok": True, "ignored": True, "reason": "unbound_chat"}
+
             if (not cat_hint or cat_hint == "auto") and chat_key:
                 for c in self.state["cats"]:
                     if c.get("boundKey") and c.get("boundKey") == chat_key:
                         cat_hint = c["id"]
                         break
 
+            # Strict 1-to-1 protection: if an explicit cat was passed by a Chrome chat page,
+            # verify that cat isn't already bound to a DIFFERENT conversation!
+            if is_chrome_chat and chat_key and cat_hint and cat_hint != "auto":
+                target_cat = self.find_cat(cat_hint)
+                if target_cat and target_cat.get("boundKey") and target_cat.get("boundKey") != chat_key:
+                    return {"ok": True, "ignored": True, "reason": "chat_mismatch"}
+
+            # If a Chrome webpage is NOT bound to any cat, NEVER pollute cats that already have 1-to-1 bindings!
+            if is_chrome_chat and (not cat_hint or cat_hint == "auto"):
+                unbound_cats = [c for c in self.state["cats"] if not c.get("boundKey")]
+                if not unbound_cats:
+                    return {"ok": True, "ignored": True, "reason": "all_cats_bound"}
+
             cat = self.route_cat(cat_hint, f"{title} {stage} {prompt} {msg}", platform)
+            if is_chrome_chat and (not cat_hint or cat_hint == "auto") and cat.get("boundKey") and cat.get("boundKey") != chat_key:
+                return {"ok": True, "ignored": True, "reason": "protected_bound_cat"}
             prev_status = cat.get("status")
 
             if not msg:

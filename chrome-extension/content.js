@@ -4,7 +4,7 @@
   const isDoubao = host.includes("doubao.com");
   if (!isGemini && !isDoubao) return;
 
-  const EXT_VERSION = "1.3.5";
+  const EXT_VERSION = "1.3.7";
   if (window.__catLakeBridgeVersion === EXT_VERSION) return;
   window.__catLakeBridgeVersion = EXT_VERSION;
   if (window.__catLakeBridgeInterval) {
@@ -28,8 +28,8 @@
   let lastReportedReplySig = "";
   let lastObservedUrl = location.href;
 
-  // Per-conversation binding state (1 conversation URL = 1 cat!)
-  let currentBoundCatId = "auto";
+  // Strict per-conversation binding state (1 concrete conversation URL = 1 cat, unbound stays silent!)
+  let currentBoundCatId = "unbound";
   let hubCats = [];
   let pickerOpen = false;
 
@@ -555,13 +555,17 @@
   }
 
   function sendReport(status, extra = {}) {
+    // Strictly ignore unbound chats for status/reply reporting so browsing other chats never pollutes any cat!
+    if (!extra.heartbeatOnly && (!currentBoundCatId || currentBoundCatId === "unbound")) {
+      return;
+    }
     const title = cleanTitle();
     const prompt = lastPrompt || title;
     try {
       chrome.runtime.sendMessage({
         type: "CAT_REPORT",
         payload: {
-          cat: currentBoundCatId || "auto",
+          cat: currentBoundCatId || "unbound",
           status,
           platform,
           source,
@@ -706,15 +710,16 @@
       pillText.textContent = `🐱 本对话：${boundCat.name} ▾`;
     } else {
       pillBtn.classList.remove("bound");
-      pillText.textContent = "🐾 绑定给猫猫 ▾";
+      pillText.textContent = "🐾 未绑定（不联动）▾";
     }
 
     menuEl.classList.toggle("open", pickerOpen);
     if (!pickerOpen) return;
 
+    const isUnbound = !boundCat;
     const rows = [
-      `<div class="menu-hdr">🔗 对话绑定小猫 · 状态桥 v${EXT_VERSION}</div>`,
-      `<button class="opt ${currentBoundCatId === "auto" ? "active" : ""}" data-cat="auto"><span>✨ 自动按关键词分配</span><span class="sub">${currentBoundCatId === "auto" ? "当前" : ""}</span></button>`,
+      `<div class="menu-hdr">🔗 对话一对一绑定小猫 · v${EXT_VERSION}</div>`,
+      `<button class="opt ${isUnbound ? "active" : ""}" data-cat="unbound"><span>🚫 不绑定（本对话不联动）</span><span class="sub">${isUnbound ? "当前" : ""}</span></button>`,
       ...hubCats.map((c) => {
         const isMe = c.id === currentBoundCatId;
         const otherBound = c.boundUrl && !isMe ? "改绑此处" : c.role || "";
@@ -741,7 +746,11 @@
             () => {
               refreshChatBinding(false);
               const target = hubCats.find((c) => c.id === chosen);
-              if (target) showInPageToast(`✅ 已绑定给「${target.name}」，副屏派活将直达此处！`);
+              if (target) {
+                showInPageToast(`✅ 已一对一绑定给「${target.name}」，切去其他对话不会误改！`);
+              } else {
+                showInPageToast("🚫 本对话已解除绑定（不再联动任何猫猫）");
+              }
             }
           );
         } catch {}
@@ -749,20 +758,21 @@
     });
   }
 
-  function refreshChatBinding(forceRender = false, previousBoundCatId = "") {
+  function refreshChatBinding(forceRender = false, previousBoundCatId = "", previousUrl = "") {
     try {
       chrome.runtime.sendMessage(
         {
           type: "GET_CHAT_BINDING",
           url: location.href,
           previousBoundCatId,
+          previousUrl,
           title: cleanTitle() || platform,
           platform,
         },
         (res) => {
           if (chrome.runtime.lastError || !res) return;
           hubCats = res.cats || [];
-          currentBoundCatId = res.catId || "auto";
+          currentBoundCatId = res.catId || "unbound";
           if (forceRender || shadowRoot) renderBinderUI();
         }
       );
@@ -773,7 +783,7 @@
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || !msg.type) return false;
     if (msg.type === "BINDING_UPDATED") {
-      currentBoundCatId = msg.catId || "auto";
+      currentBoundCatId = msg.catId || "unbound";
       refreshChatBinding(true);
       sendResponse({ ok: true });
       return false;
@@ -863,12 +873,19 @@
 
     // Detect SPA conversation switch (clicking another chat OR new chat getting its real ID URL!)
     if (location.href !== lastObservedUrl) {
+      const prevUrl = lastObservedUrl;
       const prevCat = currentBoundCatId;
+      // Immediately detach before async lookup so zero stray events leak into the previous cat!
+      currentBoundCatId = "unbound";
       lastObservedUrl = location.href;
       lastReportedReplySig = "";
       currentState = "idle";
+      hasSeenOutputGrowth = false;
+      stableTicks = 0;
+      lastPrompt = "";
       lastTextLen = getConversationTextLength();
-      refreshChatBinding(true, prevCat);
+      renderBinderUI();
+      refreshChatBinding(true, prevCat, prevUrl);
     }
 
     const curLen = getConversationTextLength();
