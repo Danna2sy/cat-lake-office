@@ -1,8 +1,8 @@
 {
-  "version": "1.4.1",
+  "version": "1.4.2",
   "appVersion": "1.4.0",
   "repo": "Danna2sy/cat-lake-office",
   "branch": "main",
   "dmgUrl": "https://github.com/Danna2sy/cat-lake-office/releases/latest/download/CatLakeOffice-macOS.dmg",
-  "notes": "桌面小猫全面升级为写实真猫 2.5D 高清版：端坐自然眨眼、同款坐姿举小白爪播报（气泡稳在耳朵上方绝不挡脸）、15帧真实四脚猫步溜达、蜷缩团子/侧躺舒展双睡姿轮换，体积骤降至 400KB 零显卡发热"
+  "notes": "修复桌面小猫走路姿势：改用原 GIF 全部 30 帧连续步态 + 锁定全局机位坐标零抖动，并同步校准猫步节奏与地面移速，彻底告别鬼畜/滑步"
 }

@@ -267,7 +267,7 @@
       sitWave: "./pet-sprites/sit_wave.webp",
       sleepDonut: "./pet-sprites/sleep_donut.webp",
       sleepSprawl: "./pet-sprites/sleep_sprawl.webp",
-      walk: Array.from({ length: 15 }, (_, i) => `./pet-sprites/walk_${i}.webp`),
+      walk: Array.from({ length: 30 }, (_, i) => `./pet-sprites/walk_${i}.webp`),
     };
 
     // Preload all sprites into browser cache for silky zero-flicker transitions
@@ -634,17 +634,17 @@
       applyPoseVisual(pose);
 
       if (pose === "walk") {
-        // Real 15-frame cat walking cycle (~14 fps, faster when AI is actively working!)
-        const frameInterval = aiMode === "working" ? 58 : 74;
+        // Full 30-frame consecutive real cat gait (105ms relaxed stroll / 78ms brisk working trot)
+        const frameInterval = aiMode === "working" ? 78 : 105;
         if (now - lastWalkFrameAt >= frameInterval) {
           walkFrame = (walkFrame + 1) % SPRITES.walk.length;
           catImg.src = SPRITES.walk[walkFrame];
           catImg.style.transform = `scaleX(${walkDir})`;
           lastWalkFrameAt = now;
         }
-        // Move native transparent window smoothly along screen bottom
+        // Sync window horizontal travel speed to actual paw stride length (zero treadmill sliding)
         if (!isPointerDown && !demo) {
-          walkStepAccum += dt * (aiMode === "working" ? 56 : 36) * walkDir;
+          walkStepAccum += dt * (aiMode === "working" ? 84 : 62) * walkDir;
           if (Math.abs(walkStepAccum) >= 1.0) {
             const step = Math.trunc(walkStepAccum);
             walkStepAccum -= step;
