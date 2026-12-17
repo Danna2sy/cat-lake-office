@@ -206,9 +206,9 @@ def read_local_version() -> dict:
     default = {
         "version": "1.3.3",
         "appVersion": "1.3.3",
-        "repo": "Danna2sy/cat-lake-office",
+        "repo": "Dannaisme2/cat-lake-office",
         "branch": "main",
-        "dmgUrl": "https://github.com/Danna2sy/cat-lake-office/releases/latest/download/CatLakeOffice-macOS.dmg",
+        "dmgUrl": "https://github.com/Dannaisme2/cat-lake-office/releases/latest/download/CatLakeOffice-macOS.dmg",
         "notes": "",
     }
     if VERSION_FILE.exists():
@@ -271,7 +271,7 @@ def read_installed_app_version(app_dst: str, fallback: str) -> str:
 
 def check_online_update() -> dict:
     local = read_local_version()
-    repo = str(local.get("repo") or "Danna2sy/cat-lake-office").strip()
+    repo = str(local.get("repo") or "Dannaisme2/cat-lake-office").strip()
     branch = str(local.get("branch") or "main").strip()
     cur_ver = str(local.get("version") or "1.3.3").strip()
     app_dst = detect_running_app_bundle() if sys.platform == "darwin" else ""
@@ -384,7 +384,7 @@ def apply_app_bundle_self_update(hub: "OfficeHub", dmg_url: str, latest_ver: str
 
 def apply_online_update(hub: "OfficeHub") -> dict:
     local = read_local_version()
-    repo = str(local.get("repo") or "Danna2sy/cat-lake-office").strip()
+    repo = str(local.get("repo") or "Dannaisme2/cat-lake-office").strip()
     branch = str(local.get("branch") or "main").strip()
 
     # Check if native macOS .app binary itself needs a full seamless self-update!

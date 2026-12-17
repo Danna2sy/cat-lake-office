@@ -15,14 +15,14 @@
 ## 安装方式（二选一，支持 Apple Silicon M1–M4 & Intel Mac）
 
 ### 方式 A：下载 `.dmg` 安装包（最直观，像装普通 Mac 软件）
-1. 前往本仓库右侧 [**Releases 页面**](https://github.com/Danna2sy/cat-lake-office/releases/latest) 下载 **`CatLakeOffice-macOS.dmg`**
+1. 前往本仓库右侧 [**Releases 页面**](https://github.com/Dannaisme2/cat-lake-office/releases/latest) 下载 **`CatLakeOffice-macOS.dmg`**
 2. 双击打开 DMG，把 **`昭言的猫猫兵团.app`** 拖进 **`Applications（应用程序）`**
 3. 从「应用程序」或 Spotlight 搜 **「昭言的猫猫兵团」** 打开即可
    > *注：免费未签名版本首次打开若弹出苹果安全提示，打开「系统设置 → 隐私与安全性」点一次 **「仍要打开」**，之后永久双击秒开。*
 
 ### 方式 B：终端一行安装（自动装进「应用程序」且自动消除苹果首次拦截）
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Danna2sy/cat-lake-office/main/install-mac.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Dannaisme2/cat-lake-office/main/install-mac.sh | bash
 ```
 
 ---

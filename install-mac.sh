@@ -2,7 +2,7 @@
 # 昭言的猫猫兵团 · macOS 一键安装正式 .app（装进「应用程序」，自动清除首次拦截，无黑框终端！）
 set -e
 
-REPO="Danna2sy/cat-lake-office"
+REPO="Dannaisme2/cat-lake-office"
 APP_NAME="昭言的猫猫兵团.app"
 APP_DEST="/Applications/${APP_NAME}"
 DMG_URL="https://github.com/${REPO}/releases/latest/download/CatLakeOffice-macOS.dmg"
